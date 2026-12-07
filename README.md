@@ -97,6 +97,9 @@ XNU Kernel:
 - [x] Make sure UART works (the mini UART, set up without an ADT)
 - [ ] Root filesystem and `launchd`
 - [ ] Try to make a VC4 driver
+- [ ] USB (PCIe + VL805 xHCI)
+- [ ] Ethernet (GENET)
+- [ ] Peripheral interrupts (SPIs) routed to cores 1-3 (plan in `docs/hardware-boot-plan.md`, phase 4)
 
 Hackintosh:
 

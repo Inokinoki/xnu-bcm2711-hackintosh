@@ -82,13 +82,25 @@ Done when the serial console shows the same `rc:` and `semtest:` lines as the CI
   `/System/Library/dyld/dyld_shared_cache_arm64`.
 - **Peripheral interrupts:** confirm the system timer shows 5/5 from hardware, then make the UART interrupt-driven.
 - **Missing commands:** `reboot`/`halt` (needs the watchdog reset), `login`/`getty`, `hostinfo`, `arch`.
-- **SMP:** done on QEMU (4 cores, patch 0051, IPIs as GIC SGI 0). Open: SPIs routed to CPU 0 only, no CPU
-  idle power-down or halt, and the armstub spin-table path on hardware.
+- **SMP:** done on QEMU (4 cores, patch 0051, IPIs as GIC SGI 0). Open: SPIs routed to CPU 0 only (planned with
+  USB and Ethernet, phase 4), no CPU idle power-down or halt, and the armstub spin-table path on hardware.
 
 ## Phase 4: larger drivers (each its own project)
 
 - Ethernet (GENET), which would put the DNS resolver to real use.
 - USB, which on the Pi 4 means PCIe plus the VL805 xHCI controller.
+- SPI routing to cores 1-3, together with USB and Ethernet (today only the system timer is an SPI, so there is
+  little to gain before them). `BCM2711GIC` writes every `GICD_ITARGETSR` byte as CPU 0. Plan:
+  - one target core per line (not the 1-of-N `0x0f` mask, which interrupts every core and can run an edge handler
+    on two cores at once), chosen by round robin, an ADT `interrupt-affinity` property or a boot-arg;
+  - only cores whose GIC CPU interface is up (`initCPU`), with a rebalance pass once the last core is done
+    (`cpuDone`), since lines registered at boot predate the secondaries; byte writes to `ITARGETSR`;
+  - in `handleInterrupt`, a full barrier between setting `interruptActive` and reading `interruptDisabledSoft`
+    (the other half of `IOInterruptController::disableInterrupt`'s handshake);
+  - audit drivers for state shared between interrupt and thread context that relied on interrupts being off;
+  - per-core interrupt counts per line, and a CI check that a line routed to CPU 2 is counted there.
+  Separate small fix: the `BCM2837Pointer` event ring is read without an acquire barrier and is not safe for two
+  readers at once.
 - 4 GiB and 8 GiB memory layouts.
 
 ## Hardware needed
