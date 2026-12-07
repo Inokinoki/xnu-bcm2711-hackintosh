@@ -1,0 +1,52 @@
+#!/bin/bash
+# clang for GNUstep-runtime Objective-C on Mach-O.
+#
+# clang's GNU runtime code generation (CGObjCGNU, also for the gnustep-1.x ABI) puts selector name strings and
+# exception type names in COMDATs, which the Mach-O backend refuses ("MachO doesn't support COMDATs"). For a
+# compile (-c) of an Objective-C(++) source this wrapper emits LLVM IR instead, drops the COMDATs (the symbols stay
+# linkonce_odr, which Mach-O represents as weak definitions, so duplicates still merge at link time) and compiles
+# the IR to the requested object. Everything else goes to clang unchanged.
+#
+#   objc-cc [clang arguments]          (OBJC_CC_CLANG: the clang to run, default clang; a name ending in ++
+#                                       selects clang++)
+set -eu
+case "$0" in
+*++) CLANG=${OBJC_CC_CLANG:-clang}++ ;;
+*) CLANG=${OBJC_CC_CLANG:-clang} ;;
+esac
+
+args=("$@")
+compile=0 objc=0 out=
+for ((i = 0; i < ${#args[@]}; i++)); do
+	a=${args[i]}
+	case "$a" in
+	-c) compile=1 ;;
+	-o) out=${args[i + 1]:-} ;;
+	-x) case "${args[i + 1]:-}" in objective-c | objective-c++) objc=1 ;; esac ;;
+	*.m | *.mm) objc=1 ;;
+	esac
+done
+if [ "$compile" = 0 ] || [ "$objc" = 0 ] || [ -z "$out" ]; then
+	exec "$CLANG" "$@"
+fi
+
+ll=$out.objc-cc.ll
+first=() cg=()
+for ((i = 0; i < ${#args[@]}; i++)); do
+	a=${args[i]}
+	case "$a" in
+	-c) first+=(-S -emit-llvm) ;;
+	-o) first+=(-o "$ll"); i=$((i + 1)) ;;
+	-arch | -target | -isysroot) first+=("$a" "${args[i + 1]}"); cg+=("$a" "${args[i + 1]}"); i=$((i + 1)) ;;
+	-mcpu=* | -march=* | -mtune=* | -O* | -g* | -m*version-min=* | -fPIC | -fpic | --target=*) first+=("$a"); cg+=("$a") ;;
+	*) first+=("$a") ;;
+	esac
+done
+
+"$CLANG" "${first[@]}"
+# drop COMDAT declarations ($name = comdat any) and the ", comdat" / ", comdat($name)" on globals
+sed -E -e '/^\$("[^"]*"|[^ ]+) = comdat (any|largest|noduplicates|exactmatch|samesize)$/d' \
+	-e 's/, comdat(\(\$("[^"]*"|[^),]+)\))?//g' "$ll" > "$ll.tmp"
+mv "$ll.tmp" "$ll"
+"$CLANG" "${cg[@]}" -Wno-override-module -c "$ll" -o "$out"
+rm -f "$ll"

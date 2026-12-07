@@ -20,6 +20,12 @@ LIBOBJC2_COMMIT=e877e782fb965c4e870d2ecf6aff58dddc6290ae
 ROBINMAP_TAG=v1.4.0
 
 TARGET_FLAGS="-mcpu=cortex-a72"
+# Objective-C goes through objc-cc (clang's GNU runtime code generation emits COMDATs, which Mach-O lacks)
+mkdir -p "$WORK/bin"
+ln -sf "$HERE/x11/objc-cc" "$WORK/bin/objc-cc"
+ln -sf "$HERE/x11/objc-cc" "$WORK/bin/objc-c++"
+OBJCC=$WORK/bin/objc-cc
+OBJCXX=$WORK/bin/objc-c++
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
 # sources
@@ -36,6 +42,7 @@ CLOSURE=$(cd "$WORK/apple/libclosure" && pwd)
 cmake -S "$WORK/libobjc2" -B "$WORK/libobjc2-build" -G Ninja \
 	-DCMAKE_BUILD_TYPE=RelWithDebInfo \
 	-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_ASM_COMPILER=clang \
+	-DCMAKE_OBJC_COMPILER="$OBJCC" -DCMAKE_OBJCXX_COMPILER="$OBJCXX" \
 	-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
 	-DCMAKE_C_FLAGS="$TARGET_FLAGS -I$CLOSURE" -DCMAKE_CXX_FLAGS="$TARGET_FLAGS -I$CLOSURE" \
 	-DCMAKE_OBJC_FLAGS="$TARGET_FLAGS -I$CLOSURE" -DCMAKE_OBJCXX_FLAGS="$TARGET_FLAGS -I$CLOSURE" \
@@ -49,10 +56,11 @@ DESTDIR="$OUT" cmake --install "$WORK/libobjc2-build"
 
 # test program
 mkdir -p "$OUT$PREFIX/bin"
-xcrun clang -target arm64-apple-macos13.0 $TARGET_FLAGS -O1 -g \
+"$OBJCC" -target arm64-apple-macos13.0 $TARGET_FLAGS -O1 -g \
 	-fobjc-runtime=gnustep-1.9 -fblocks -fobjc-exceptions -fno-constant-cfstrings \
 	-Wno-objc-root-class -I"$OUT$PREFIX/include" -I"$CLOSURE" \
-	"$HERE/src/objctest.m" -L"$OUT$PREFIX/lib" -lobjc -o "$OUT$PREFIX/bin/objctest"
+	-c "$HERE/src/objctest.m" -o "$WORK/objctest.o"
+clang -target arm64-apple-macos13.0 "$WORK/objctest.o" -L"$OUT$PREFIX/lib" -lobjc -o "$OUT$PREFIX/bin/objctest"
 
 find "$OUT$PREFIX" -type f | sort
 otool -L "$OUT$PREFIX/bin/objctest" "$OUT$PREFIX"/lib/libobjc*.dylib
