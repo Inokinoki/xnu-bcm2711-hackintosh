@@ -6,6 +6,10 @@ name: userland-x11
 
 on:
   workflow_dispatch:
+  # the link gate runs against the base root, so a new base root re-runs this
+  workflow_run:
+    workflows: [userland-arm64]
+    types: [completed]
   push:
     branches: [main]
     paths:
@@ -20,6 +24,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: macos-15
     timeout-minutes: 90
     permissions:
