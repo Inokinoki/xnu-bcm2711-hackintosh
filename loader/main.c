@@ -340,6 +340,20 @@ void loader_main(uint64_t dtb)
 		ba->CommandLine[i] = p->cmdline[i];
 	ba->memSizeActual = p->mem_size;
 	gic_init();
+
+	/*
+	 * Secondary cores. On the Pi the firmware's armstub holds cores 1-3 in its spin table
+	 * (0xd8 + 8 * n) until it reads an address there; send them to _start, which drops them
+	 * to EL1 and parks them on cpu_release (0x80040) for the kernel. On QEMU they already
+	 * started at _start and these writes land in unused RAM.
+	 */
+	{
+		extern char _start[], cpu_release[];
+		for (int n = 1; n < 4; n++)
+			*(volatile uint64_t *)(uintptr_t)(0xd8 + 8 * n) = (uint64_t)(uintptr_t)_start;
+		__asm__ volatile("dsb sy; sev" ::: "memory");
+		uart_line("cpu_release", (uint64_t)(uintptr_t)cpu_release);
+	}
 	uart_line("boot_args", ba_pa);
 	uart_line("jump", p->entry_va + pa_of_va);
 

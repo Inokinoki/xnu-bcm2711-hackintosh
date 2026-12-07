@@ -15,6 +15,7 @@ BCM283X_PERIPH_BASE = 0xFE000000
 BCM283X_PERIPH_SIZE = 0x01800000
 TIMEBASE_HZ = 54000000
 SYSTIMER_GIC_ID = 97
+CPU_RELEASE_PA = 0x80040   # loader/start.S cpu_release: one u64 per core
 
 
 class Node:
@@ -108,5 +109,18 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None):
     cpu0.prop('state', 'running')
     cpu0.prop('reg', struct.pack('<I', 0))
     cpu0.prop('timebase-frequency', struct.pack('<I', TIMEBASE_HZ))
+
+    # Cores 1-3 wait in the loader's holding pen (loader/start.S); the kernel (BCM2837CPU)
+    # starts one by writing its entry address to cpu-release-addr. reg = MPIDR Aff0, which
+    # is also the core's GIC-400 CPU interface number. cpus=N on the command line limits them.
+    for n in range(1, 4):
+        c = cpus.child('cpu%d' % n)
+        c.prop('name', 'cpu%d' % n)
+        c.prop('device_type', 'cpu')
+        c.prop('compatible', 'arm,cortex-a72')
+        c.prop('state', 'waiting')
+        c.prop('reg', struct.pack('<I', n))
+        c.prop('timebase-frequency', struct.pack('<I', TIMEBASE_HZ))
+        c.prop('cpu-release-addr', CPU_RELEASE_PA + 8 * n)
 
     return serialize(root)

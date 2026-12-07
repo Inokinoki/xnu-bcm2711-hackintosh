@@ -32,10 +32,43 @@ _start:
 	adr	x2, bad
 	csel	x1, x1, x2, eq
 	bl	puts
+	/* release core 1 from the loader's holding pen (cpu_release at 0x80040, entry 1) */
+	adr	x0, secondary
+	ldr	x2, =0x80048
+	str	x0, [x2]
+	dsb	sy
+	sev
+	adr	x2, sec_flag
+	mov	x5, #0x4000000
+5:	ldr	x3, [x2]
+	cbnz	x3, 6f
+	subs	x5, x5, #1
+	b.ne	5b
+6:	cmp	x3, #(0x100 | 1)		/* core 1, EL1 */
+	adr	x1, smp_ok
+	adr	x4, smp_bad
+	csel	x1, x1, x4, eq
+	bl	puts
 	adr	x1, done
 	bl	puts
 1:	wfe
 	b	1b
+
+	/* core 1: report MPIDR Aff0 and the exception level it arrived in, then stop */
+secondary:
+	mrs	x0, mpidr_el1
+	and	x0, x0, #0xff
+	mrs	x1, CurrentEL
+	lsr	x1, x1, #2
+	orr	x0, x0, x1, lsl #8
+	adr	x2, sec_flag
+	str	x0, [x2]
+	dsb	sy
+7:	wfe
+	b	7b
+	.balign	8
+sec_flag:
+	.quad	0
 puts:	ldrb	w2, [x1], #1
 	cbz	w2, 9f
 2:	ldr	w3, [x20, #0x14]		/* AUX_MU_LSR */
@@ -70,4 +103,6 @@ l_cl:	.asciz	"cmdline: "
 nl:	.asciz	"\r\n"
 ok:	.asciz	"top-of-RAM write/read OK\r\n"
 bad:	.asciz	"top-of-RAM write/read FAILED\r\n"
+smp_ok:	.asciz	"secondary core 1 released from the holding pen, running in EL1\r\n"
+smp_bad:	.asciz	"secondary core 1 did not start\r\n"
 done:	.asciz	"SELFTEST DONE\r\n"

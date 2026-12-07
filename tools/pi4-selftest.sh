@@ -16,4 +16,4 @@ $OBJCOPY -O binary "$OUT/selftest.elf" "$OUT/selftest.bin"
 python3 "$HERE/tools/mkselftest.py" "$OUT/selftest.bin" "$OUT/selftest.macho"
 OUT="$OUT" "$HERE/tools/pi4-qemu-boot.sh" "$OUT/selftest.macho" "${1:-10}" || true
 cat "$OUT/uart1.log"
-grep -q "SELFTEST DONE" "$OUT/uart1.log" && grep -q "write/read OK" "$OUT/uart1.log" && echo "SELFTEST PASS"
+grep -q "SELFTEST DONE" "$OUT/uart1.log" && grep -q "write/read OK" "$OUT/uart1.log" && grep -q "secondary core 1 released" "$OUT/uart1.log" && echo "SELFTEST PASS"
