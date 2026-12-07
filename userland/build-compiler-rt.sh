@@ -7,7 +7,8 @@
 #
 # Added from upstream compiler-rt (llvmorg-17.0.6, the LLVM runtimes' version), since Apple's libcompiler_rt has them
 # and the toolchain's archive does not: __gcc_personality_v0 (C compiled with -fexceptions and cleanups, e.g.
-# libobjc2) and __clear_cache (sys_icache_invalidate on Darwin). They bind to libunwind and libsystem_platform.
+# libobjc2) and __clear_cache (sys_icache_invalidate on Darwin). They bind to libunwind and libsystem_platform, and compiler-rt's abort helper they pull in to libsystem_c's
+# __assert_rtn.
 set -eu
 mkdir -p "${1:?usage: $0 OUTROOT}/usr/lib/system"
 OUTROOT=$(cd "$1" && pwd)
@@ -29,7 +30,7 @@ xcrun clang $CF -c "$W/clear_cache.c" -o "$W/clear_cache.o"
 xcrun clang -target arm64-apple-macos13.0 -isysroot "$SDK" -dynamiclib -nostdlib \
 	-install_name /usr/lib/system/libcompiler_rt.dylib -umbrella System \
 	-compatibility_version 1 -current_version 1 \
-	-L"$OUTROOT/usr/lib/system" -lsystem_kernel -L"$SDK/usr/lib/system" -lunwind -lsystem_platform \
+	-L"$OUTROOT/usr/lib/system" -lsystem_kernel -L"$SDK/usr/lib/system" -lunwind -lsystem_platform -lsystem_c \
 	-Wl,-all_load "$A" "$W/chkstk_darwin.o" "$W/gcc_personality_v0.o" "$W/clear_cache.o" \
 	-o "$OUTROOT/usr/lib/system/libcompiler_rt.dylib"
 nm -gU "$OUTROOT/usr/lib/system/libcompiler_rt.dylib" | grep -E "___gcc_personality_v0|___clear_cache|___chkstk_darwin"
