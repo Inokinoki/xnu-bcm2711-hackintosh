@@ -58,7 +58,8 @@ until tried on a board.
 3. **Mini UART baud.** The driver assumes a 250 MHz core clock. Set `enable_uart=1` and verify the divisor on the
    wire.
 4. **RNG.** Build the loader with `LOADER_CFLAGS=-DUSE_RNG200` instead of the counter seed.
-5. **Watchdog and boot-args.** Drop `wdt=-1` once timing is real; keep `cpus=1`.
+5. **Watchdog and boot-args.** Drop `wdt=-1` once timing is real. Try `cpus=1` first: secondary cores start through the firmware's
+   armstub spin table (`0xe0`/`0xe8`/`0xf0` -> loader `_start` -> holding pen), which QEMU does not exercise.
 
 Done when the serial console shows the same `rc:` and `semtest:` lines as the CI boot.
 
@@ -81,7 +82,8 @@ Done when the serial console shows the same `rc:` and `semtest:` lines as the CI
   `/System/Library/dyld/dyld_shared_cache_arm64`.
 - **Peripheral interrupts:** confirm the system timer shows 5/5 from hardware, then make the UART interrupt-driven.
 - **Missing commands:** `reboot`/`halt` (needs the watchdog reset), `login`/`getty`, `hostinfo`, `arch`.
-- **SMP:** bring up secondary CPUs and IPIs through the GIC.
+- **SMP:** done on QEMU (4 cores, patch 0051, IPIs as GIC SGI 0). Open: SPIs routed to CPU 0 only, no CPU
+  idle power-down or halt, and the armstub spin-table path on hardware.
 
 ## Phase 4: larger drivers (each its own project)
 

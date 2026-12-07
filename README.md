@@ -59,7 +59,13 @@ Fork point: upstream `rootfs-ramdisk` (xnu-8796.141.3, HFS+ RAM disk root, SD ro
 - Real Pi 4 hardware: untested. Known open points: mini UART baud (kernel driver assumes `core_freq=250`),
   SD slot is EMMC2 on hardware (`sdbase=0xfe340000` boot-arg; QEMU uses EMMC at `0xfe300000`), rng200 seed
   (loader built with `LOADER_CFLAGS=-DUSE_RNG200`; QEMU has no RNG so the default is a non-secure counter seed).
-- Still one CPU (`cpus=1`), no GIC-400 driver yet (the architected timer goes through FIQ as on the Pi 3 port).
+- **SMP: 4 cores on QEMU** (patch 0051, userland-boot run 47871743321): cores 1-3 drop to EL1 in the loader and wait
+  in a holding pen (`cpu_release` at `0x80040`, ADT `cpu-release-addr`); `BCM2837CPU` starts each with
+  `processor_start`, writing xnu's reset vector there. IPIs are GIC SGI 0; each core sets up its banked GIC state and
+  timer FIQ on first start. Boot prints `BCM2837 CPU: 4 of 4 CPUs running`, userland sees `hw.activecpu: 4`, and the
+  full self-test passes. `cpus=4` is the default of `tools/pi4-qemu-boot.sh` (`CPUS=1` for one core). SPIs still go
+  to CPU 0 only; no CPU suspend or halt. On the Pi the loader sends the firmware's armstub spin table
+  (`0xe0`/`0xe8`/`0xf0`) to the same pen; untested.
 
 xnu's own Pi board config is spelled `BCM2837` (`MACHINE_CONFIG`, `ARM64_BOARD_CONFIG_BCM2837`); it is kept so the
 upstream xnu sources still match, the patches change what it means.

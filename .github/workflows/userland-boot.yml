@@ -93,7 +93,7 @@ jobs:
           export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
           kernel=$(find build/kernel -maxdepth 1 -type f -name 'kernel.development.bcm2837' | head -1)
           # -d int logs every exception QEMU takes (ESR/FAR/ELR): the fatal user-mode fault shows up there
-          CPUS=4 QEMU_D=int,guest_errors RAMDISK=build/root.img MEM=2G CC=aarch64-elf-gcc OUT=$PWD/build/qemu tools/pi4-qemu-boot.sh "$kernel" 420
+          QEMU_D=int,guest_errors RAMDISK=build/root.img MEM=2G CC=aarch64-elf-gcc OUT=$PWD/build/qemu tools/pi4-qemu-boot.sh "$kernel" 420
 
       - name: Exceptions taken from user mode (QEMU -d int)
         if: always()
@@ -185,7 +185,7 @@ jobs:
       - name: Boot result
         run: |
           grep -q "USERLAND-SELFTEST-OK" build/qemu/uart1.log
-          # SMP (CPUS=4): the three secondary cores are released from the loader's holding pen
+          # SMP (cpus=4, the default): the three secondary cores are released from the loader's holding pen
           grep -q "BCM2837 CPU: 4 of 4 CPUs running" build/qemu/uart1.log
           grep -q "hw.activecpu: 4" build/qemu/uart1.log
           grep -q "rc: sort ok" build/qemu/uart1.log
@@ -237,6 +237,7 @@ jobs:
           grep -q "USERLAND-SELFTEST-OK" build/qemu-sdpart/uart1.log
           grep -q "init: / is read-write (/dev/sdroot0)" build/qemu-sdpart/uart1.log
           grep -q "sdroot0 on / (hfs, local)" build/qemu-sdpart/uart1.log
+          grep -q "hw.activecpu: 4" build/qemu-sdpart/uart1.log
           grep -q "semtest: crypto done ALL-OK" build/qemu-sdpart/uart1.log
 
   # Stock QEMU fixes raspi4b at 2 GiB (its board revision), so the 4 GiB layout needs QEMU built with the 4 GiB

@@ -22,7 +22,7 @@ QEMU=${QEMU:-qemu-system-aarch64}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$HERE/build/qemu-pi4}
 MEM=${MEM:-2G}
-CPUS=${CPUS:-1}          # cores xnu enables (boot-arg cpus=N); QEMU raspi4b always has 4
+CPUS=${CPUS:-4}          # cores xnu enables (boot-arg cpus=N; 1 = no SMP); QEMU raspi4b always has 4
 case "$MEM" in
     1G) TOP=0x40000000 ;; 2G) TOP=0x80000000 ;; 4G|8G) TOP=0xfc000000 ;;
     HW) TOP=0x2b000000; PAYLOAD_OFF=0x04000000; QEMU_M=${QEMU_M:-2G} ;;
