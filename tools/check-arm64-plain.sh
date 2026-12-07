@@ -5,12 +5,12 @@
 #   tools/check-arm64-plain.sh FILE|DIR...
 #
 # Per Mach-O file, checks: only the arm64 slice (not arm64e, not x86_64); cpusubtype ALL; no PAC, LSE or
-# RCpc instruction in __text; every dependency is under /usr/lib (our own root, not the SDK or a
-# system framework); an ad-hoc or better code signature. Non-Mach-O files are skipped.
+# RCpc instruction in __text; every dependency is under /usr/lib, /usr/X11/lib or /usr/GNUstep/lib (our own
+# root, not the SDK or a system framework); an ad-hoc or better code signature. Non-Mach-O files are skipped.
 # Exit status is the number of failing files.
 set -u
 BAD_INSN='^(pac[a-z0-9]*|aut[a-z0-9]*|xpac[a-z0-9]*|bra[ab]z?|blra[ab]z?|retaa|retab|eretaa|eretab|ldra[ab]|ldadd[a-z]*|ldclr[a-z]*|ldset[a-z]*|ldeor[a-z]*|ldsmax[a-z]*|ldsmin[a-z]*|ldumax[a-z]*|ldumin[a-z]*|swp[a-z]*|cas[a-z]*|ldapr[a-z]*|ldapur[a-z]*|stlur[a-z]*)$'
-OK_DEP='^/usr/lib/(libSystem\.B\.dylib|system/[^/]+\.dylib|libc\+\+(abi)?(\.1)?\.dylib|lib[A-Za-z0-9_+.-]+\.dylib)$'
+OK_DEP='^/usr/lib/(libSystem\.B\.dylib|system/[^/]+\.dylib|libc\+\+(abi)?(\.1)?\.dylib|lib[A-Za-z0-9_+.-]+\.dylib)$|^/usr/(X11|GNUstep)/lib/lib[A-Za-z0-9_+.-]+\.dylib$'
 fail=0
 
 report() {

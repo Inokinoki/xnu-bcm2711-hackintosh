@@ -1,0 +1,67 @@
+name: userland-x11
+
+# X11 and GNUstep for the BCM2711 userland (docs/x11-gnustep-plan.md), as plain arm64 for the Cortex-A72, in a
+# root of their own (/usr/X11, /usr/GNUstep) that userland-boot merges into the base root.
+# Phase 0: GNUstep's Objective-C runtime (libobjc2) and its test program.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "userland/x11/**"
+      - "userland/src/objctest.m"
+      - "tools/check-arm64-plain.sh"
+      - ".github/workflows/userland-x11.yml"
+
+concurrency:
+  group: userland-x11-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          brew install ninja
+          XC=$(ls -d /Applications/Xcode_15*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$XC" ] || XC=/Applications/Xcode_16.4.app
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          cmake --version | head -1
+
+      - name: libobjc2 and objctest
+        run: userland/x11/build-libobjc2.sh build/x11/work build/x11/root
+
+      - name: Base root (latest successful userland-arm64 run)
+        run: |
+          id=$(gh run list --workflow userland-arm64.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "userland from run $id"
+          gh run download "$id" -n userland-arm64-root -D build/base
+
+      - name: Undefined symbols against the merged root (tools/macho_undef.py)
+        run: |
+          mkdir -p build/merged
+          rsync -a build/base/ build/merged/
+          rsync -a build/x11/root/ build/merged/
+          python3 -I tools/macho_undef.py build/merged --fail
+
+      - name: Gate (plain arm64, dependencies in our root)
+        run: tools/check-arm64-plain.sh build/x11/root
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-x11-root
+          path: build/x11/root/
+          if-no-files-found: error
+          retention-days: 14

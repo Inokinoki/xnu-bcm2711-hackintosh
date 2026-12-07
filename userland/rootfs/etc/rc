@@ -44,6 +44,11 @@ pagesize
 getconf PAGE_SIZE
 dmesg | head -2
 mount
+# GNUstep's Objective-C runtime, when the userland-x11 root is merged in (docs/x11-gnustep-plan.md, phase 0)
+if [ -x /usr/GNUstep/bin/objctest ]; then
+	echo "rc: objc"
+	/usr/GNUstep/bin/objctest || echo "rc: objctest exited with $?"
+fi
 # boot-arg fbtest=1: draw the test picture through IOKit and keep the screen (the boot test takes a screendump)
 case " $(sysctl -n kern.bootargs) " in
 *" fbtest=1 "*) fbtest hold & sleep 2 ;;

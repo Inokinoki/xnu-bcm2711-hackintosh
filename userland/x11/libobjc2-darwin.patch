@@ -1,0 +1,54 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3f07337..4212bb4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -136,6 +136,9 @@ option(OLDABI_COMPAT
+ 	"Enable compatibility with GCC and old GNUstep ABIs"
+ 	${OLD_ABI_COMPAT_DEFAULT})
+ option(LEGACY_COMPAT "Enable legacy compatibility features" OFF)
++# The ABI the runtime's own Objective-C sources use. gnustep-2.0 finds its metadata through ELF/COFF section
++# bounds; Mach-O targets need gnustep-1.9 (constructor-registered modules, OLDABI_COMPAT).
++set(LIBOBJC_RUNTIME_ABI "gnustep-2.0" CACHE STRING "-fobjc-runtime for the runtime's own sources")
+ option(DEBUG_ARC_COMPAT
+ 	"Log warnings for classes that don't hit ARC fast paths" OFF)
+ option(ENABLE_OBJCXX "Enable support for Objective-C++" ON)
+@@ -241,6 +244,10 @@ if (EMBEDDED_BLOCKS_RUNTIME)
+ 	list(APPEND libobjc_HDRS objc/blocks_private.h)
+ 	list(APPEND libobjc_HDRS objc/blocks_runtime.h)
+ 	add_definitions(-DEMBEDDED_BLOCKS_RUNTIME)
++elseif (APPLE)
++	# Darwin: libSystem's blocks runtime (Apple's libclosure) has _Block_use_RR2; its Block_private.h comes
++	# from the include path the caller sets
++	add_definitions(-DHAVE_BLOCK_USE_RR2)
+ else ()
+ 	find_library(BLOCKS_RUNTIME_LIBRARY BlocksRuntime)
+ 	if (BLOCKS_RUNTIME_LIBRARY)
+@@ -258,7 +265,7 @@ else ()
+ endif ()
+ 
+ add_library(objc SHARED ${libobjc_C_SRCS} ${libobjc_ASM_SRCS} ${libobjc_OBJC_SRCS} ${libobjc_OBJCXX_SRCS} ${libobjc_ASM_OBJS})
+-target_compile_options(objc PRIVATE "$<$<OR:$<COMPILE_LANGUAGE:OBJC>,$<COMPILE_LANGUAGE:OBJCXX>>:-Wno-gnu-folding-constant;-Wno-deprecated-objc-isa-usage;-Wno-objc-root-class;-fobjc-runtime=gnustep-2.0>$<$<COMPILE_LANGUAGE:C>:-Xclang;-fexceptions;-Wno-gnu-folding-constant>")
++target_compile_options(objc PRIVATE "$<$<OR:$<COMPILE_LANGUAGE:OBJC>,$<COMPILE_LANGUAGE:OBJCXX>>:-Wno-gnu-folding-constant;-Wno-deprecated-objc-isa-usage;-Wno-objc-root-class;-fobjc-runtime=${LIBOBJC_RUNTIME_ABI}>$<$<COMPILE_LANGUAGE:C>:-Xclang;-fexceptions;-Wno-gnu-folding-constant>")
+ 
+ list(APPEND libobjc_CXX_SRCS ${libobjcxx_CXX_SRCS})
+ target_sources(objc PRIVATE ${libobjc_CXX_SRCS})
+diff --git a/objc_msgSend.aarch64.S b/objc_msgSend.aarch64.S
+index a41cba5..7f9e022 100644
+--- a/objc_msgSend.aarch64.S
++++ b/objc_msgSend.aarch64.S
+@@ -188,10 +188,15 @@
+ 										  // Load 63:12 of SmallObjectClasses address
+ 										  // We use the CDECL macro as Windows prefixes
+ 										  // cdecl conforming symbols with "_".
++#ifdef __APPLE__
++	adrp   x10, CDECL(SmallObjectClasses)@PAGE     // Mach-O page and page-offset relocations
++	add    x10, x10, CDECL(SmallObjectClasses)@PAGEOFF
++#else
+ 	adrp   x10, CDECL(SmallObjectClasses) // The macro handles this transparently.
+ 
+ 										  // Add lower 12-bits of SmallObjectClasses address to x10
+ 	add    x10, x10, :lo12:CDECL(SmallObjectClasses)
++#endif
+ 	ldr    x9, [x10, x9, lsl #3]
+ 
+ 	b      1b

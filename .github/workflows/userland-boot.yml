@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
   workflow_run:
-    workflows: [userland-arm64]
+    workflows: [userland-arm64, userland-x11]
     types: [completed]
   push:
     branches: [main]
@@ -58,6 +58,18 @@ jobs:
           echo "kernel from run $id"
           gh run download "$id" -n xnu-8796.141.3-bcm2711-kernel -D build/kernel
           ls -l build/kernel | head
+
+      - name: X11 and GNUstep root (latest successful userland-x11 run, merged into the root)
+        id: x11root
+        continue-on-error: true
+        run: |
+          id=$(gh run list --workflow userland-x11.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          [ -n "$id" ] && [ "$id" != null ] || { echo "no successful userland-x11 run yet"; exit 0; }
+          echo "X11/GNUstep root from run $id"
+          gh run download "$id" -n userland-x11-root -D build/x11root
+          rsync -a build/x11root/ build/root/
+          find build/root/usr/GNUstep/bin -type f -exec chmod 755 {} +
+          ls -lR build/root/usr/GNUstep | head -40
 
       - name: dyld shared cache for the root
         id: dsc
@@ -208,6 +220,11 @@ jobs:
           grep -q "semtest: crypto done ALL-OK" build/qemu/uart1.log
           grep -q "semtest: message from child -> 0 id 4242 (child status 0)" build/qemu/uart1.log
           grep -q "uid=0(root)" build/qemu/uart1.log
+          # GNUstep's Objective-C runtime (userland-x11, docs/x11-gnustep-plan.md phase 0), when that root was merged
+          if [ -f build/root/usr/GNUstep/bin/objctest ]; then
+            grep "objctest:" build/qemu/uart1.log || true
+            grep -q "objctest: OBJCTEST-PASS" build/qemu/uart1.log
+          fi
 
       - name: SD card boot result
         if: always()
