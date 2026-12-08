@@ -8,6 +8,7 @@
  * test can check the screen (tools/check-xpi.py) and the pointer path (serial mouse -> BCM2837Pointer -> Xpi ->
  * X protocol). Pixel values are written as they are: the screen is depth 24 TrueColor, 0x00RRGGBB.
  */
+#include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <X11/Xlib.h>
@@ -46,8 +47,18 @@ main(void)
 		int x, y, wx, wy;
 		unsigned m;
 		if (XQueryPointer(d, root, &r, &c, &x, &y, &wx, &wy, &m) && (x != lx || y != ly)) {
-			printf("xpitest: pointer at %d %d\n", x, y);
-			fflush(stdout);
+			/* a fresh /dev/console each time: once /etc/rc ends, the console login revokes the tty that
+			 * stdout came from and writes to it are lost (the injected motion comes after that) */
+			char line[64];
+			int n = snprintf(line, sizeof line, "xpitest: pointer at %d %d\n", x, y);
+			int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+			if (fd >= 0) {
+				write(fd, line, n);
+				close(fd);
+			} else {
+				fputs(line, stdout);
+				fflush(stdout);
+			}
 			lx = x;
 			ly = y;
 		}
