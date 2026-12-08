@@ -32,6 +32,19 @@ index 3f07337..4212bb4 100644
  
  list(APPEND libobjc_CXX_SRCS ${libobjcxx_CXX_SRCS})
  target_sources(objc PRIVATE ${libobjc_CXX_SRCS})
+diff --git a/eh_personality.c b/eh_personality.c
+index d638d97..c4f82b2 100644
+--- a/eh_personality.c
++++ b/eh_personality.c
+@@ -213,7 +213,7 @@ void objc_exception_rethrow(struct _Unwind_Exception *e);
+ void objc_exception_throw(id object)
+ {
+ 	struct thread_data *td = get_thread_data();
+-	DEBUG_LOG("Throwing %p, in flight exception: %p\n", object, td->lastThrownObject);
++	DEBUG_LOG("Throwing %p\n", object);  /* lastThrownObject is gone from thread_data */
+ 	DEBUG_LOG("Exception caught by C++: %d\n", td->cxxCaughtException);
+ 	// If C++ caught the exception, then we may need to make C++ rethrow it if
+ 	// we want to preserve exception state.  Rethrows should be handled with
 diff --git a/objc_msgSend.aarch64.S b/objc_msgSend.aarch64.S
 index a41cba5..7f9e022 100644
 --- a/objc_msgSend.aarch64.S
