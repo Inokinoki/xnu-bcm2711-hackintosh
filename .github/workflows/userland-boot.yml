@@ -140,9 +140,10 @@ jobs:
           echo "SD image: $size bytes of HFS+ in a $p byte card"
           # QEMU raspi4b puts the card on the legacy EMMC controller (0xfe300000, the driver's default); hardware uses EMMC2
           # with the X server in the root, boot-arg x11=1: Xpi and xpitest on the framebuffer, a screendump near the
-          # end and three serial mouse reports before it (docs/x11-gnustep-plan.md, phase 1)
+          # end, and three serial mouse reports as soon as the X socket is up, while /etc/rc still runs (after rc the
+          # console is revoked and xpitest's pointer line would be lost) (docs/x11-gnustep-plan.md, phase 1)
           if [ -f build/root/usr/X11/bin/Xpi ]; then
-            export MOUSE=1 EXTRA_BOOTARGS=x11=1 SHOT=$PWD/build/x11-screen.ppm SHOT_AFTER=540
+            export MOUSE=1 MOUSE_WHEN="rc: x11 socket" EXTRA_BOOTARGS=x11=1 SHOT=$PWD/build/x11-screen.ppm SHOT_AFTER=540
           fi
           SDIMG=build/sd.img MEM=2G CC=aarch64-elf-gcc OUT=$PWD/build/qemu-sd tools/pi4-qemu-boot.sh "$kernel" 600
 

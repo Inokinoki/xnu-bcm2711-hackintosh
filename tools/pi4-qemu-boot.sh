@@ -68,13 +68,11 @@ echo "$MEM" > "$OUT/payload.mem"
 rm -f "$OUT/uart1.log"
 # SHOT=file.ppm: take a screendump of the emulated display SHOT_AFTER (default 90) seconds after the start.
 # MOUSE=1: the PL011 (serial0) is a unix socket, and three Microsoft serial mouse reports (dx 100, dy 50 each)
-# are written to it 15 seconds before the screendump.
-if [ -n "${SHOT:-}" ]; then
-    rm -f "$OUT/mon.sock" "$OUT/mouse.sock"
-    (
-        sleep "$(( ${SHOT_AFTER:-90} - 15 ))"
-        if [ -n "${MOUSE:-}" ]; then
-            python3 - "$OUT/mouse.sock" <<'PY' || true
+# are written to it 15 seconds before the screendump, or, with MOUSE_WHEN=pattern, as soon as the console log
+# (uart1.log) has a line matching that grep pattern (for a client that only reports while /etc/rc runs: after rc the
+# console tty is revoked and background output is lost).
+send_mouse() {
+    python3 - "$OUT/mouse.sock" <<'PY' || true
 import socket, sys, time
 c = socket.socket(socket.AF_UNIX)
 c.connect(sys.argv[1])
@@ -83,7 +81,24 @@ for _ in range(3):
     time.sleep(0.5)
 time.sleep(1)
 PY
-        fi
+}
+rm -f "$OUT/mon.sock" "$OUT/mouse.sock"
+if [ -n "${MOUSE:-}" ] && [ -n "${MOUSE_WHEN:-}" ]; then
+    (
+        i=0
+        until grep -aq -- "$MOUSE_WHEN" "$OUT/uart1.log" 2>/dev/null; do
+            sleep 0.5
+            i=$((i + 1))
+            [ "$i" -lt $(( SECS * 2 )) ] || exit 0
+        done
+        echo "mouse: reports sent after \"$MOUSE_WHEN\""
+        send_mouse
+    ) &
+fi
+if [ -n "${SHOT:-}" ]; then
+    (
+        sleep "$(( ${SHOT_AFTER:-90} - 15 ))"
+        [ -z "${MOUSE:-}" ] || [ -n "${MOUSE_WHEN:-}" ] || send_mouse
         sleep 12
         python3 - "$OUT/mon.sock" "$SHOT" <<'PY' || true
 import socket, sys, time
