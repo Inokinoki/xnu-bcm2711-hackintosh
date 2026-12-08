@@ -13,6 +13,7 @@
 #include <objc/message.h>
 #include <objc/objc-arc.h>
 #include <objc/objc-exception.h>
+#include <objc/hooks.h>
 #include <Block.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -186,6 +187,17 @@ uncaught(id exception)
 	exit(3);
 }
 
+/*
+ * Weak loads of objects whose class has its own retain/release (not the runtime's fast ARC path) go through this
+ * hook; gnustep-base's NSObject sets it, our test root class has to. Under the weak-reference lock the object is
+ * alive, so hand it back for the runtime to retain.
+ */
+static id
+weak_load(id obj)
+{
+	return obj;
+}
+
 static void *
 thread_main(void *arg)
 {
@@ -251,11 +263,15 @@ main(void)
 
 	/* weak references are cleared when the object goes away */
 	running("weak: store");
+	_objc_weak_load = weak_load;
 	id weak = nil;
 	Counter *w = [Counter new];
 	objc_storeWeak(&weak, w);
 	running("weak: load");
-	int before = objc_loadWeak(&weak) == w;
+	/* objc_loadWeak retains (our -retain) and autoreleases (our -autorelease does nothing): balance it */
+	id loaded = objc_loadWeak(&weak);
+	int before = loaded == w;
+	[loaded release];
 	running("weak: release");
 	[w release];
 	running("weak: load after release");
