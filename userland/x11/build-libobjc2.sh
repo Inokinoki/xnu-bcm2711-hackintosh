@@ -46,7 +46,7 @@ cmake -S "$WORK/libobjc2" -B "$WORK/libobjc2-build" -G Ninja \
 	-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_ASM_COMPILER=clang \
 	-DCMAKE_OBJC_COMPILER="$OBJCC" -DCMAKE_OBJCXX_COMPILER="$OBJCXX" \
 	-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-	-DCMAKE_C_FLAGS="$TARGET_FLAGS -I$CLOSURE" -DCMAKE_CXX_FLAGS="$TARGET_FLAGS -I$CLOSURE" \
+	-DCMAKE_C_FLAGS="$TARGET_FLAGS -I$CLOSURE -DNO_OBJCXX" -DCMAKE_CXX_FLAGS="$TARGET_FLAGS -I$CLOSURE" \
 	-DCMAKE_OBJC_FLAGS="$TARGET_FLAGS -I$CLOSURE" -DCMAKE_OBJCXX_FLAGS="$TARGET_FLAGS -I$CLOSURE" \
 	-DCMAKE_ASM_FLAGS="$TARGET_FLAGS" \
 	-DCMAKE_INSTALL_PREFIX=$PREFIX -DCMAKE_INSTALL_NAME_DIR=$PREFIX/lib -DCMAKE_MACOSX_RPATH=OFF \
@@ -63,6 +63,8 @@ mkdir -p "$OUT$PREFIX/bin"
 	-Wno-objc-root-class -I"$OUT$PREFIX/include" -I"$CLOSURE" \
 	-c "$HERE/src/objctest.m" -o "$WORK/objctest.o"
 clang -target arm64-apple-macos13.0 "$WORK/objctest.o" -L"$OUT$PREFIX/lib" -lobjc -o "$OUT$PREFIX/bin/objctest"
+# plain C++ exceptions, to tell libobjc2 problems from libc++abi/libunwind ones
+xcrun clang++ -target arm64-apple-macos13.0 $TARGET_FLAGS -O1 -g -std=c++17 "$HERE/src/cxxtest.cc" -o "$OUT$PREFIX/bin/cxxtest"
 
 find "$OUT$PREFIX" -type f | sort
 otool -L "$OUT$PREFIX/bin/objctest" "$OUT$PREFIX"/lib/libobjc*.dylib

@@ -45,6 +45,10 @@ getconf PAGE_SIZE
 dmesg | head -2
 mount
 # GNUstep's Objective-C runtime, when the userland-x11 root is merged in (docs/x11-gnustep-plan.md, phase 0)
+if [ -x /usr/GNUstep/bin/cxxtest ]; then
+	echo "rc: c++ exceptions"
+	/usr/GNUstep/bin/cxxtest || echo "rc: cxxtest exited with $?"
+fi
 if [ -x /usr/GNUstep/bin/objctest ]; then
 	echo "rc: objc"
 	/usr/GNUstep/bin/objctest || echo "rc: objctest exited with $?"

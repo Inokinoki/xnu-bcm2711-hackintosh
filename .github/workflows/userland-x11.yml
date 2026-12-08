@@ -15,6 +15,7 @@ on:
     paths:
       - "userland/x11/**"
       - "userland/src/objctest.m"
+      - "userland/src/cxxtest.cc"
       - "tools/check-arm64-plain.sh"
       - ".github/workflows/userland-x11.yml"
 
