@@ -18,6 +18,8 @@ OUT=$(cd "$2" && pwd)
 X=/usr/X11
 SDK=${SDK:-$(xcrun --sdk macosx --show-sdk-path)}
 
+# libX11's locale files go through sed with LC_CTYPE=C, which a UTF-8 LC_ALL (the runner's) overrides
+export LC_ALL=C
 export MACOSX_DEPLOYMENT_TARGET=13.0
 export CC=clang CXX=clang++
 export CFLAGS="-mcpu=cortex-a72 -O2 -g"
