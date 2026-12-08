@@ -2,7 +2,8 @@ name: userland-x11
 
 # X11 and GNUstep for the BCM2711 userland (docs/x11-gnustep-plan.md), as plain arm64 for the Cortex-A72, in a
 # root of their own (/usr/X11, /usr/GNUstep) that userland-boot merges into the base root.
-# Phase 0: GNUstep's Objective-C runtime (libobjc2) and its test program.
+# Phase 0: GNUstep's Objective-C runtime (libobjc2) and its test program. Phase 1: the X server (Xpi) and the X
+# libraries it needs, with the xpitest client.
 
 on:
   workflow_dispatch:
@@ -16,6 +17,8 @@ on:
       - "userland/x11/**"
       - "userland/src/objctest.m"
       - "userland/src/cxxtest.cc"
+      - "userland/src/xpitest.c"
+      - "userland/src/iokit-lite/**"
       - "tools/check-arm64-plain.sh"
       - ".github/workflows/userland-x11.yml"
 
@@ -40,7 +43,7 @@ jobs:
 
       - name: Toolchain
         run: |
-          brew install ninja
+          brew install ninja meson pkgconf
           XC=$(ls -d /Applications/Xcode_15*.app 2>/dev/null | sort -V | tail -1)
           [ -n "$XC" ] || XC=/Applications/Xcode_16.4.app
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
@@ -51,6 +54,9 @@ jobs:
       - name: libobjc2 and objctest
         # LIBOBJC2_DEBUG_EH=1 in env: libobjc2's exception trace on the console
         run: userland/x11/build-libobjc2.sh build/x11/work build/x11/root
+
+      - name: X server (Xpi), X libraries, keymaps and xpitest
+        run: userland/x11/build-x11.sh build/x11/xwork build/x11/root
 
       - name: Base root (latest successful userland-arm64 run)
         run: |

@@ -57,4 +57,18 @@ fi
 case " $(sysctl -n kern.bootargs) " in
 *" fbtest=1 "*) fbtest hold & sleep 2 ;;
 esac
+# boot-arg x11=1: the X server on the framebuffer (Xpi) and a test client that keeps running, when the
+# userland-x11 root was merged in (docs/x11-gnustep-plan.md, phase 1); the boot test takes a screendump
+case " $(sysctl -n kern.bootargs) " in
+*" x11=1 "*)
+	if [ -x /usr/X11/bin/Xpi ]; then
+		echo "rc: x11"
+		/usr/X11/bin/Xpi :0 -noreset -nolisten tcp &
+		i=0
+		while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
+		echo "rc: x11 socket after ${i}s"
+		DISPLAY=:0 /usr/X11/bin/xpitest &
+		sleep 5
+	fi ;;
+esac
 echo "rc: done USERLAND-SELFTEST-OK"

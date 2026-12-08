@@ -1,0 +1,145 @@
+#!/bin/sh
+# The X server for the BCM2711 userland: X libraries, xkbcomp and keymaps, and Xpi (Xvfb patched to draw on the
+# IOKit framebuffer, userland/x11/xorg-server-xpi.patch), plus the xpitest client. Plain arm64 for the Cortex-A72
+# against our libSystem, installed under /usr/X11. Phase 1 of docs/x11-gnustep-plan.md. macOS with Xcode, meson,
+# ninja and pkgconf.
+#
+#   userland/x11/build-x11.sh WORKDIR OUTROOT
+#
+# Sources are the tarballs in userland/x11/sources.txt (sha256 checked). Each package is installed into OUTROOT
+# with DESTDIR; the build looks for them through copies of their .pc files with /usr/X11 pointing into OUTROOT
+# (WORKDIR/pc, the only pkg-config search path, so nothing from Homebrew is picked up). Libtool archives are
+# removed after each install, since they name /usr/X11 paths.
+set -eu
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "${1:?usage: $0 WORKDIR OUTROOT}" "${2:?usage: $0 WORKDIR OUTROOT}"
+WORK=$(cd "$1" && pwd)
+OUT=$(cd "$2" && pwd)
+X=/usr/X11
+SDK=${SDK:-$(xcrun --sdk macosx --show-sdk-path)}
+
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export CC=clang CXX=clang++
+export CFLAGS="-mcpu=cortex-a72 -O2 -g"
+export CXXFLAGS="$CFLAGS"
+export LDFLAGS="-Wl,-headerpad_max_install_names"
+export PKG_CONFIG_LIBDIR="$WORK/pc:$WORK/host/share/pkgconfig:$WORK/host/lib/pkgconfig"
+unset PKG_CONFIG_PATH
+mkdir -p "$WORK/src" "$WORK/build" "$WORK/pc" "$WORK/tarballs"
+
+# fetch and unpack every source
+grep -v '^#' "$HERE/x11/sources.txt" | while read -r name url sum; do
+	[ -n "$name" ] || continue
+	t="$WORK/tarballs/${url##*/}"
+	[ -f "$t" ] || curl -fsSL --retry 3 -o "$t" "$url"
+	echo "$sum  $t" | shasum -a 256 -c - >/dev/null || { echo "sha256 mismatch: $t"; exit 1; }
+	[ -d "$WORK/src/$name" ] || tar -xf "$t" -C "$WORK/src"
+done
+
+# .pc files of everything installed so far, with /usr/X11 pointing into OUTROOT
+sync_pc() {
+	for f in "$OUT$X"/lib/pkgconfig/*.pc "$OUT$X"/share/pkgconfig/*.pc; do
+		[ -f "$f" ] || continue
+		sed "s|$X|$OUT$X|g" "$f" > "$WORK/pc/${f##*/}"
+	done
+	find "$OUT$X" -name '*.la' -delete
+}
+
+# autotools package: NAME [configure options]
+at() {
+	name=$1
+	shift
+	echo "=== $name"
+	mkdir -p "$WORK/build/$name"
+	(cd "$WORK/build/$name" && "$WORK/src/$name/configure" --prefix=$X --disable-static --enable-shared \
+		--disable-silent-rules "$@" >configure.out 2>&1) || { tail -60 "$WORK/build/$name/config.log"; exit 1; }
+	make -C "$WORK/build/$name" -j"$(sysctl -n hw.ncpu)"
+	make -C "$WORK/build/$name" install DESTDIR="$OUT" >/dev/null
+	sync_pc
+}
+
+# meson package: NAME [meson options]
+ms() {
+	name=$1
+	shift
+	echo "=== $name"
+	meson setup "$WORK/build/$name" "$WORK/src/$name" --prefix=$X --libdir=lib --buildtype=release \
+		-Ddefault_library=shared --wrap-mode=nodownload "$@"
+	meson compile -C "$WORK/build/$name"
+	DESTDIR="$OUT" meson install -C "$WORK/build/$name" --no-rebuild
+	sync_pc
+}
+
+ms xorgproto-2024.1 -Dlegacy=false
+# xcb-proto is only needed to build libxcb (protocol XML and its Python generator): a host install
+echo "=== xcb-proto-1.17.0"
+mkdir -p "$WORK/build/xcb-proto"
+(cd "$WORK/build/xcb-proto" && "$WORK/src/xcb-proto-1.17.0/configure" --prefix="$WORK/host" >/dev/null && make install >/dev/null)
+at libXau-1.0.12
+at xtrans-1.5.2 --disable-docs
+at libxcb-1.17.0 --disable-devel-docs --without-doxygen
+at libX11-1.8.10 --disable-specs --without-xmlto --without-fop --without-launchd --disable-xf86bigfont
+ms libxkbfile-1.1.3
+at xkbcomp-1.4.7 --with-xkb-config-root=$X/share/X11/xkb
+ms xkeyboard-config-2.43 -Dnls=false -Dxkb-base=$X/share/X11/xkb
+ms pixman-0.44.2 -Dtests=disabled -Ddemos=disabled -Dgtk=disabled -Dlibpng=disabled -Dopenmp=disabled
+at libfontenc-1.1.8
+# built-in fonts only (fixed and cursor, compiled into the library): clients draw text with Xft, not core fonts
+at libXfont2-2.0.7 --disable-devel-docs --disable-freetype --disable-fc --without-bzip2
+
+# the IOKit client calls Xpi uses (userland/src/iokit-lite), with MIG stubs from the device.defs of our xnu
+echo "=== iokit-lite"
+[ -d "$WORK/apple/xnu" ] || python3 -I "$HERE/fetch-sources.py" "$WORK/apple" xnu
+mkdir -p "$WORK/iokit"
+(cd "$WORK/iokit" && xcrun mig -arch arm64 -isysroot "$SDK" -DIOKIT=1 -I"$WORK/apple/xnu/osfmk" \
+	-user iokitmig.c -header iokitmig.h -server /dev/null -sheader /dev/null "$WORK/apple/xnu/osfmk/device/device.defs")
+for f in "$HERE/src/iokit-lite/iokit_lite.c" "$WORK/iokit/iokitmig.c"; do
+	clang -target arm64-apple-macos13.0 $CFLAGS -I"$WORK/iokit" -I"$HERE/src/iokit-lite" -c "$f" \
+		-o "$WORK/iokit/$(basename "$f" .c).o"
+done
+rm -f "$WORK/iokit/libiokit-lite.a"
+ar rcs "$WORK/iokit/libiokit-lite.a" "$WORK/iokit/iokit_lite.o" "$WORK/iokit/iokitmig.o"
+
+if [ ! -f "$WORK/src/xorg-server-21.1.15/hw/vfb/xpi.c" ]; then
+	(cd "$WORK/src/xorg-server-21.1.15" && patch -p1 < "$HERE/x11/xorg-server-xpi.patch")
+fi
+# Xvfb and Xpi only; no GLX, DRI, MIT-SHM (SysV shared memory is untested here), XDMCP or input thread; fonts are
+# the built-in ones; compiled keymaps go to /tmp
+ms xorg-server-21.1.15 \
+	-Dxorg=false -Dxephyr=false -Dxnest=false -Dxwin=false -Dxquartz=false -Dxvfb=true \
+	-Dglx=false -Dglamor=false -Ddri1=false -Ddri2=false -Ddri3=false -Ddrm=false \
+	-Dmitshm=false -Dxdmcp=false -Dxdm-auth-1=false -Dsecure-rpc=false -Dinput_thread=false \
+	-Dxselinux=false -Dxcsecurity=false -Ddga=false -Dxvmc=false -Dudev=false -Dudev_kms=false \
+	-Dhal=false -Dsystemd_logind=false -Dlibunwind=false -Ddtrace=false \
+	-Ddocs=false -Ddevel-docs=false -Ddocs-pdf=false \
+	-Dsha1=CommonCrypto -Dlisten_tcp=false -Dlisten_local=false -Dlisten_unix=true \
+	-Ddefault_font_path=built-ins \
+	-Dxkb_dir=$X/share/X11/xkb -Dxkb_bin_dir=$X/bin -Dxkb_output_dir=/tmp \
+	-Dxpi_iokit="$WORK/iokit/libiokit-lite.a" -Dxpi_iokit_include="$HERE/src/iokit-lite"
+
+# test client
+clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \
+	-o "$OUT$X/bin/xpitest"
+
+# meson gives its libraries @rpath install names: point them, and references to them, at /usr/X11/lib
+for f in $(find "$OUT$X/lib" "$OUT$X/bin" -type f); do
+	file "$f" | grep -q Mach-O || continue
+	changed=
+	id=$(otool -D "$f" | sed -n 2p)
+	case "$id" in
+	@rpath/*) install_name_tool -id "$X/lib/${id#@rpath/}" "$f"; changed=1 ;;
+	esac
+	for dep in $(otool -L "$f" | sed 1d | awk '{print $1}' | grep '^@rpath/' || true); do
+		install_name_tool -change "$dep" "$X/lib/${dep#@rpath/}" "$f"
+		changed=1
+	done
+	for rp in $(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}'); do
+		install_name_tool -delete_rpath "$rp" "$f"
+		changed=1
+	done
+	[ -z "$changed" ] || codesign -f -s - "$f" 2>/dev/null
+done
+
+du -sh "$OUT$X" "$OUT$X"/*
+ls -l "$OUT$X/bin"
+otool -L "$OUT$X/bin/Xpi" "$OUT$X/bin/xpitest" "$OUT$X/bin/xkbcomp"

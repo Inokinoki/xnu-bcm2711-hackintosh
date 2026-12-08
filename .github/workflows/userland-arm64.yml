@@ -14,6 +14,7 @@ on:
       - "!userland/x11/**"
       - "!userland/src/objctest.m"
       - "!userland/src/cxxtest.cc"
+      - "!userland/src/xpitest.c"
       - "tools/check-arm64-plain.sh"
       - "tools/macho_undef.py"
       - ".github/workflows/userland-arm64.yml"

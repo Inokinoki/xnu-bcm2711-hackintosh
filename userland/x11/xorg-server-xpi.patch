@@ -1,0 +1,430 @@
+diff --git a/hw/vfb/InitInput.c b/hw/vfb/InitInput.c
+index 2c272fa..f6189cc 100644
+--- a/hw/vfb/InitInput.c
++++ b/hw/vfb/InitInput.c
+@@ -42,6 +42,9 @@ from The Open Group.
+ #include "xserver-properties.h"
+ #include "exevents.h"
+ #include "extinit.h"
++#ifdef XPI
++#include "xpi.h"
++#endif
+ 
+ void
+ ProcessInputEvents(void)
+@@ -137,6 +140,9 @@ InitInput(int argc, char *argv[])
+     xiclass = MakeAtom(XI_KEYBOARD, sizeof(XI_KEYBOARD) - 1, TRUE);
+     AssignTypeAndName(k, xiclass, "Xvfb keyboard");
+     (void) mieqInit();
++#ifdef XPI
++    xpiInputInit(p, k);
++#endif
+ }
+ 
+ void
+diff --git a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
+index 48efb61..9a688a5 100644
+--- a/hw/vfb/InitOutput.c
++++ b/hw/vfb/InitOutput.c
+@@ -67,6 +67,9 @@ from The Open Group.
+ #include "miline.h"
+ #include "glx_extinit.h"
+ #include "randrstr.h"
++#ifdef XPI
++#include "xpi.h"
++#endif
+ 
+ #define VFB_DEFAULT_WIDTH      1280
+ #define VFB_DEFAULT_HEIGHT     1024
+@@ -255,6 +258,9 @@ ddxUseMsg(void)
+ #ifdef HAS_SHM
+     ErrorF("-shmem                 put framebuffers in shared memory\n");
+ #endif
++#ifdef XPI
++    xpiUseMsg();
++#endif
+ }
+ 
+ int
+@@ -375,7 +381,11 @@ ddxProcessArgument(int argc, char *argv[], int i)
+     }
+ #endif
+ 
++#ifdef XPI
++    return xpiProcessArgument(argc, argv, i);
++#else
+     return 0;
++#endif
+ }
+ 
+ static void
+@@ -869,6 +879,24 @@ vfbScreenInit(ScreenPtr pScreen, int argc, char **argv)
+     if (dpiy == 0)
+         dpiy = 100;
+ 
++#ifdef XPI
++    /* screen 0 is the IOKit framebuffer: its geometry, and its memory as the screen pixmap; only the XWD header
++     * and colormap (which the framebuffer has no room for) are allocated */
++    if (pScreen->myNum == 0 && !pvfb->pfbMemory && fbmemtype == NORMAL_MEMORY_FB &&
++        xpiFramebuffer(&pvfb->width, &pvfb->height, &pvfb->paddedBytesWidth, &pvfb->depth, &pbits)) {
++        pvfb->bitsPerPixel = 32;
++        pvfb->paddedWidth = pvfb->paddedBytesWidth / 4;
++        pvfb->ncolors = 256;
++        pvfb->sizeInBytes = SIZEOF(XWDheader) + XWD_WINDOW_NAME_LEN + pvfb->ncolors * SIZEOF(XWDColor);
++        pvfb->pXWDHeader = (XWDFileHeader *) calloc(1, pvfb->sizeInBytes);
++        if (!pvfb->pXWDHeader)
++            return FALSE;
++        pvfb->pXWDCmap = (XWDColor *) ((char *) pvfb->pXWDHeader + SIZEOF(XWDheader) + XWD_WINDOW_NAME_LEN);
++        pvfb->pfbMemory = pbits;
++    }
++    else
++#endif
++    {
+     pvfb->paddedBytesWidth = PixmapBytePad(pvfb->width, pvfb->depth);
+     pvfb->bitsPerPixel = vfbBitsPerPixel(pvfb->depth);
+     if (pvfb->bitsPerPixel >= 8)
+@@ -876,6 +904,7 @@ vfbScreenInit(ScreenPtr pScreen, int argc, char **argv)
+     else
+         pvfb->paddedWidth = pvfb->paddedBytesWidth * 8;
+     pbits = vfbAllocateFramebufferMemory(pvfb);
++    }
+     if (!pbits)
+         return FALSE;
+ 
+diff --git a/hw/vfb/meson.build b/hw/vfb/meson.build
+index 7332866..d67c06e 100644
+--- a/hw/vfb/meson.build
++++ b/hw/vfb/meson.build
+@@ -22,6 +22,29 @@ xvfb_server = executable(
+     install: true,
+ )
+ 
++# Xpi: Xvfb drawing on the IOKit framebuffer of the Raspberry Pi 4 xnu kernel (xpi.c); xpi_iokit is the static
++# archive with the IOKit client calls and their MIG stubs, xpi_iokit_include the directory of iokit_lite.h
++if get_option('xpi_iokit') != ''
++    executable(
++        'Xpi',
++        srcs + ['xpi.c'],
++        include_directories: inc,
++        c_args: ['-DXPI', '-I' + get_option('xpi_iokit_include')],
++        dependencies: common_dep,
++        link_with: [
++            libxserver_main,
++            libxserver_fb,
++            libxserver,
++            libxserver_xkb_stubs,
++            libxserver_xi_stubs,
++            libxserver_glx,
++            libglxvnd,
++        ],
++        link_args: [get_option('xpi_iokit')],
++        install: true,
++    )
++endif
++
+ install_man(configure_file(
+     input: 'man/Xvfb.man',
+     output: 'Xvfb.1',
+diff --git a/hw/vfb/xpi.c b/hw/vfb/xpi.c
+new file mode 100644
+index 0000000..c2c2dc0
+--- /dev/null
++++ b/hw/vfb/xpi.c
+@@ -0,0 +1,257 @@
++/*
++ * Xpi: the IOKit side of Xvfb on the Raspberry Pi 4 xnu kernel (see xpi.h).
++ *
++ * Screen: BCM2837Framebuffer user client. Selector 0 returns width, height, rowBytes and depth; selector 1 with
++ * one scalar turns the kernel's console mirror on (1) or off (0); memory type 0 is the framebuffer, 0x00RRGGBB
++ * words, which is what depth 24 TrueColor with the default masks expects.
++ *
++ * Pointer: BCM2837Pointer user client. Selector 0 takes the oldest report: valid, dx, dy, buttons (bit 0 left,
++ * bit 1 right). It has no file descriptor to wait on, so a server timer polls it.
++ *
++ * Keyboard (-kbd PATH): bytes from a tty in raw mode, turned into key presses for the evdev keycodes of the
++ * default "us" layout (Linux key code + 8), with Shift and Control pressed around them as needed.
++ */
++#ifdef HAVE_DIX_CONFIG_H
++#include <dix-config.h>
++#endif
++
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <termios.h>
++#include <unistd.h>
++/* Mach headers before X's (misc.h defines min and max) */
++#include "iokit_lite.h"
++
++#include <X11/X.h>
++#include "misc.h"
++#include "os.h"
++#include "inputstr.h"
++#include "inpututils.h"
++#include "mipointer.h"
++#include "xpi.h"
++
++static Bool fbOpen;
++static int fbWidth, fbHeight, fbPitch, fbDepth;
++static char *fbBase;
++
++Bool
++xpiFramebuffer(int *width, int *height, int *pitch, int *depth, char **base)
++{
++    if (!fbOpen) {
++        mach_port_t service, connect;
++        uint64_t info[4] = { 0 };
++        uint32_t n = 4;
++        void *addr = NULL;
++        size_t size = 0;
++        uint64_t off = 0;
++        kern_return_t kr;
++
++        if ((kr = iol_find_service("BCM2837Framebuffer", &service)) != KERN_SUCCESS) {
++            ErrorF("Xpi: no BCM2837Framebuffer service (0x%x)\n", kr);
++            return FALSE;
++        }
++        if ((kr = iol_open(service, 0, &connect)) != KERN_SUCCESS) {
++            ErrorF("Xpi: framebuffer open failed (0x%x)\n", kr);
++            return FALSE;
++        }
++        if ((kr = iol_call(connect, 0, NULL, 0, info, &n)) != KERN_SUCCESS || n != 4) {
++            ErrorF("Xpi: framebuffer info failed (0x%x, %u values)\n", kr, n);
++            return FALSE;
++        }
++        if ((kr = iol_map(connect, 0, &addr, &size)) != KERN_SUCCESS) {
++            ErrorF("Xpi: framebuffer map failed (0x%x)\n", kr);
++            return FALSE;
++        }
++        fbWidth = (int) info[0];
++        fbHeight = (int) info[1];
++        fbPitch = (int) info[2];
++        fbDepth = (int) info[3];
++        if (fbDepth != 32 || (size_t) fbPitch * fbHeight > size || fbPitch % 4) {
++            ErrorF("Xpi: unsupported framebuffer %dx%d pitch %d depth %d (%zu bytes)\n",
++                   fbWidth, fbHeight, fbPitch, fbDepth, size);
++            return FALSE;
++        }
++        iol_call(connect, 1, &off, 1, NULL, NULL);
++        fbBase = addr;
++        fbOpen = TRUE;
++        ErrorF("Xpi: framebuffer %dx%d pitch %d at %p\n", fbWidth, fbHeight, fbPitch, addr);
++    }
++    *width = fbWidth;
++    *height = fbHeight;
++    *pitch = fbPitch;
++    *depth = 24;
++    *base = fbBase;
++    return TRUE;
++}
++
++/* pointer */
++
++static DeviceIntPtr xpiPointer, xpiKeyboard;
++static mach_port_t pointerConnect = MACH_PORT_NULL;
++static OsTimerPtr pointerTimer;
++static unsigned pointerButtons;
++static Bool pointerReported;
++
++#define POINTER_POLL_MS 20
++
++static CARD32
++xpiPointerPoll(OsTimerPtr timer, CARD32 now, void *arg)
++{
++    uint64_t r[4];
++    uint32_t n = 4;
++    ValuatorMask mask;
++
++    if (!xpiPointer || !xpiPointer->enabled)
++        return POINTER_POLL_MS;
++    input_lock();
++    while (iol_call(pointerConnect, 0, NULL, 0, r, &n) == KERN_SUCCESS && n == 4 && r[0]) {
++        int dx = (int) (int64_t) r[1], dy = (int) (int64_t) r[2];
++        unsigned buttons = (unsigned) r[3], changed = buttons ^ pointerButtons;
++
++        n = 4;
++        if (!pointerReported) {
++            ErrorF("Xpi: first pointer report dx %d dy %d buttons %u\n", dx, dy, buttons);
++            pointerReported = TRUE;
++        }
++        if (dx || dy) {
++            valuator_mask_zero(&mask);
++            valuator_mask_set(&mask, 0, dx);
++            valuator_mask_set(&mask, 1, dy);
++            QueuePointerEvents(xpiPointer, MotionNotify, 0, POINTER_RELATIVE, &mask);
++        }
++        valuator_mask_zero(&mask);
++        /* bit 0 is the left button (X button 1), bit 1 the right one (X button 3) */
++        if (changed & 1)
++            QueuePointerEvents(xpiPointer, (buttons & 1) ? ButtonPress : ButtonRelease, 1, 0, &mask);
++        if (changed & 2)
++            QueuePointerEvents(xpiPointer, (buttons & 2) ? ButtonPress : ButtonRelease, 3, 0, &mask);
++        pointerButtons = buttons;
++    }
++    input_unlock();
++    return POINTER_POLL_MS;
++}
++
++/* keyboard */
++
++static const char *kbdPath;
++static int kbdFd = -1;
++
++#define KEY_LEFTCTRL    29
++#define KEY_LEFTSHIFT   42
++#define SHIFT           0x100
++
++/* ASCII to Linux key code (| SHIFT when the us layout needs Shift for it); 0 when there is no key */
++static const unsigned short asciiKey[128] = {
++    ['\033'] = 1, ['\b'] = 14, [0x7f] = 14, ['\t'] = 15, ['\r'] = 28, ['\n'] = 28, [' '] = 57,
++    ['1'] = 2, ['2'] = 3, ['3'] = 4, ['4'] = 5, ['5'] = 6, ['6'] = 7, ['7'] = 8, ['8'] = 9, ['9'] = 10, ['0'] = 11,
++    ['!'] = 2 | SHIFT, ['@'] = 3 | SHIFT, ['#'] = 4 | SHIFT, ['$'] = 5 | SHIFT, ['%'] = 6 | SHIFT,
++    ['^'] = 7 | SHIFT, ['&'] = 8 | SHIFT, ['*'] = 9 | SHIFT, ['('] = 10 | SHIFT, [')'] = 11 | SHIFT,
++    ['-'] = 12, ['_'] = 12 | SHIFT, ['='] = 13, ['+'] = 13 | SHIFT,
++    ['['] = 26, ['{'] = 26 | SHIFT, [']'] = 27, ['}'] = 27 | SHIFT,
++    [';'] = 39, [':'] = 39 | SHIFT, ['\''] = 40, ['"'] = 40 | SHIFT, ['`'] = 41, ['~'] = 41 | SHIFT,
++    ['\\'] = 43, ['|'] = 43 | SHIFT, [','] = 51, ['<'] = 51 | SHIFT, ['.'] = 52, ['>'] = 52 | SHIFT,
++    ['/'] = 53, ['?'] = 53 | SHIFT,
++    ['q'] = 16, ['w'] = 17, ['e'] = 18, ['r'] = 19, ['t'] = 20, ['y'] = 21, ['u'] = 22, ['i'] = 23, ['o'] = 24,
++    ['p'] = 25, ['a'] = 30, ['s'] = 31, ['d'] = 32, ['f'] = 33, ['g'] = 34, ['h'] = 35, ['j'] = 36, ['k'] = 37,
++    ['l'] = 38, ['z'] = 44, ['x'] = 45, ['c'] = 46, ['v'] = 47, ['b'] = 48, ['n'] = 49, ['m'] = 50,
++};
++
++static void
++xpiKey(unsigned linuxKey, Bool down)
++{
++    QueueKeyboardEvents(xpiKeyboard, down ? KeyPress : KeyRelease, linuxKey + 8);
++}
++
++static void
++xpiKeyboardRead(int fd, int ready, void *data)
++{
++    unsigned char buf[64];
++    ssize_t len = read(fd, buf, sizeof(buf));
++
++    if (len <= 0 || !xpiKeyboard || !xpiKeyboard->enabled)
++        return;
++    input_lock();
++    for (ssize_t i = 0; i < len; i++) {
++        unsigned c = buf[i] & 0x7f, key, ctrl = 0;
++
++        if (c >= 1 && c <= 26 && c != '\b' && c != '\t' && c != '\r' && c != '\n') {
++            ctrl = 1;           /* Control-letter */
++            c += 'a' - 1;
++        }
++        if (c >= 'A' && c <= 'Z')
++            key = asciiKey[c - 'A' + 'a'] | SHIFT;
++        else
++            key = asciiKey[c];
++        if (!key)
++            continue;
++        if (ctrl)
++            xpiKey(KEY_LEFTCTRL, TRUE);
++        if (key & SHIFT)
++            xpiKey(KEY_LEFTSHIFT, TRUE);
++        xpiKey(key & 0xff, TRUE);
++        xpiKey(key & 0xff, FALSE);
++        if (key & SHIFT)
++            xpiKey(KEY_LEFTSHIFT, FALSE);
++        if (ctrl)
++            xpiKey(KEY_LEFTCTRL, FALSE);
++    }
++    input_unlock();
++}
++
++void
++xpiInputInit(DeviceIntPtr pointer, DeviceIntPtr keyboard)
++{
++    xpiPointer = pointer;
++    xpiKeyboard = keyboard;
++
++    if (pointerConnect == MACH_PORT_NULL) {
++        mach_port_t service;
++        kern_return_t kr;
++
++        if ((kr = iol_find_service("BCM2837Pointer", &service)) != KERN_SUCCESS ||
++            (kr = iol_open(service, 0, &pointerConnect)) != KERN_SUCCESS) {
++            ErrorF("Xpi: no pointer device (0x%x)\n", kr);
++            pointerConnect = MACH_PORT_NULL;
++        }
++        else
++            ErrorF("Xpi: pointer device open\n");
++    }
++    if (pointerConnect != MACH_PORT_NULL)
++        pointerTimer = TimerSet(pointerTimer, 0, POINTER_POLL_MS, xpiPointerPoll, NULL);
++
++    if (kbdPath && kbdFd < 0) {
++        struct termios t;
++
++        kbdFd = open(kbdPath, O_RDONLY | O_NONBLOCK | O_NOCTTY);
++        if (kbdFd < 0)
++            ErrorF("Xpi: keyboard %s: %s\n", kbdPath, strerror(errno));
++        else {
++            if (tcgetattr(kbdFd, &t) == 0) {
++                cfmakeraw(&t);
++                tcsetattr(kbdFd, TCSANOW, &t);
++            }
++            ErrorF("Xpi: keyboard %s\n", kbdPath);
++        }
++    }
++    if (kbdFd >= 0)
++        SetNotifyFd(kbdFd, xpiKeyboardRead, X_NOTIFY_READ, NULL);
++}
++
++int
++xpiProcessArgument(int argc, char *argv[], int i)
++{
++    if (strcmp(argv[i], "-kbd") == 0) {
++        if (i + 1 >= argc)
++            UseMsg();
++        kbdPath = argv[i + 1];
++        return 2;
++    }
++    return 0;
++}
++
++void
++xpiUseMsg(void)
++{
++    ErrorF("-kbd tty               read key presses from this tty (raw mode)\n");
++}
+diff --git a/hw/vfb/xpi.h b/hw/vfb/xpi.h
+new file mode 100644
+index 0000000..1eb609e
+--- /dev/null
++++ b/hw/vfb/xpi.h
+@@ -0,0 +1,21 @@
++/*
++ * Xpi: Xvfb on the Raspberry Pi 4 xnu kernel's IOKit framebuffer (BCM2837Framebuffer) with input from the serial
++ * pointer service (BCM2837Pointer) and, optionally, a tty. docs/x11-gnustep-plan.md in xnu-bcm2711-hackintosh.
++ */
++#ifndef XPI_H
++#define XPI_H
++
++#include "input.h"
++
++/* Map the framebuffer (once per server run) and turn the kernel's console mirror off. The kernel turns it back
++ * on when the connection closes, i.e. when the server exits or crashes. FALSE when there is no framebuffer. */
++Bool xpiFramebuffer(int *width, int *height, int *pitch, int *depth, char **base);
++
++/* Feed the devices: a timer polls the pointer service; the keyboard tty (-kbd) is read when ready. */
++void xpiInputInit(DeviceIntPtr pointer, DeviceIntPtr keyboard);
++
++/* -kbd PATH: read key presses from this tty (raw mode). Returns the argument count used, 0 if not ours. */
++int xpiProcessArgument(int argc, char *argv[], int i);
++void xpiUseMsg(void);
++
++#endif
+diff --git a/meson_options.txt b/meson_options.txt
+index b12d521..1e20625 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -136,3 +136,8 @@ option('devel-docs', type: 'combo', choices: ['true', 'false', 'auto'], value: '
+         description: 'Build development documentation')
+ option('docs-pdf', type: 'combo', choices: ['true', 'false', 'auto'], value: 'auto',
+         description: 'Whether to build PDF version of documentation. Setting is ignored if documentation is not built.')
++
++option('xpi_iokit', type: 'string', value: '',
++        description: 'Build Xpi (Xvfb on the IOKit framebuffer): path of the IOKit client archive')
++option('xpi_iokit_include', type: 'string', value: '',
++        description: 'Directory of iokit_lite.h for Xpi')
