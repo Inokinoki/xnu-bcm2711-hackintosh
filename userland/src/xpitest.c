@@ -16,6 +16,8 @@
 int
 main(void)
 {
+	/* out of /etc/rc's process group, or its exit (SIGHUP) ends the test window */
+	setsid();
 	Display *d = XOpenDisplay(NULL);
 	if (!d) {
 		printf("xpitest: cannot open display\n");

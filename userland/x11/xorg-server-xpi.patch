@@ -121,7 +121,7 @@
      output: 'Xvfb.1',
 --- /dev/null
 +++ b/hw/vfb/xpi.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,320 @@
 +/*
 + * Xpi: the IOKit side of Xvfb on the Raspberry Pi 4 xnu kernel (see xpi.h).
 + *
@@ -168,6 +168,13 @@
 +Bool
 +xpiFramebuffer(int *width, int *height, int *pitch, int *depth, char **base)
 +{
++    /*
++     * A session of its own: started in the background by /etc/rc, the server would otherwise be in rc's
++     * process group and get its SIGHUP (a server reset, which closes the framebuffer) when rc exits.
++     */
++    if (getsid(0) != getpid())
++        setsid();
++
 +    if (!fbOpen) {
 +        mach_port_t service, connect;
 +        uint64_t info[4] = { 0 };
