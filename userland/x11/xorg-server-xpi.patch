@@ -1,8 +1,6 @@
-diff --git a/hw/vfb/InitInput.c b/hw/vfb/InitInput.c
-index 2c272fa..f6189cc 100644
 --- a/hw/vfb/InitInput.c
 +++ b/hw/vfb/InitInput.c
-@@ -42,6 +42,9 @@ from The Open Group.
+@@ -42,6 +42,9 @@
  #include "xserver-properties.h"
  #include "exevents.h"
  #include "extinit.h"
@@ -12,7 +10,7 @@ index 2c272fa..f6189cc 100644
  
  void
  ProcessInputEvents(void)
-@@ -137,6 +140,9 @@ InitInput(int argc, char *argv[])
+@@ -137,6 +140,9 @@
      xiclass = MakeAtom(XI_KEYBOARD, sizeof(XI_KEYBOARD) - 1, TRUE);
      AssignTypeAndName(k, xiclass, "Xvfb keyboard");
      (void) mieqInit();
@@ -22,11 +20,9 @@ index 2c272fa..f6189cc 100644
  }
  
  void
-diff --git a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
-index 48efb61..9a688a5 100644
 --- a/hw/vfb/InitOutput.c
 +++ b/hw/vfb/InitOutput.c
-@@ -67,6 +67,9 @@ from The Open Group.
+@@ -67,6 +67,9 @@
  #include "miline.h"
  #include "glx_extinit.h"
  #include "randrstr.h"
@@ -36,7 +32,7 @@ index 48efb61..9a688a5 100644
  
  #define VFB_DEFAULT_WIDTH      1280
  #define VFB_DEFAULT_HEIGHT     1024
-@@ -255,6 +258,9 @@ ddxUseMsg(void)
+@@ -255,6 +258,9 @@
  #ifdef HAS_SHM
      ErrorF("-shmem                 put framebuffers in shared memory\n");
  #endif
@@ -46,7 +42,7 @@ index 48efb61..9a688a5 100644
  }
  
  int
-@@ -375,7 +381,11 @@ ddxProcessArgument(int argc, char *argv[], int i)
+@@ -375,7 +381,11 @@
      }
  #endif
  
@@ -58,7 +54,7 @@ index 48efb61..9a688a5 100644
  }
  
  static void
-@@ -869,6 +879,24 @@ vfbScreenInit(ScreenPtr pScreen, int argc, char **argv)
+@@ -869,6 +879,24 @@
      if (dpiy == 0)
          dpiy = 100;
  
@@ -83,7 +79,7 @@ index 48efb61..9a688a5 100644
      pvfb->paddedBytesWidth = PixmapBytePad(pvfb->width, pvfb->depth);
      pvfb->bitsPerPixel = vfbBitsPerPixel(pvfb->depth);
      if (pvfb->bitsPerPixel >= 8)
-@@ -876,6 +904,7 @@ vfbScreenInit(ScreenPtr pScreen, int argc, char **argv)
+@@ -876,6 +904,7 @@
      else
          pvfb->paddedWidth = pvfb->paddedBytesWidth * 8;
      pbits = vfbAllocateFramebufferMemory(pvfb);
@@ -91,11 +87,9 @@ index 48efb61..9a688a5 100644
      if (!pbits)
          return FALSE;
  
-diff --git a/hw/vfb/meson.build b/hw/vfb/meson.build
-index 7332866..d67c06e 100644
 --- a/hw/vfb/meson.build
 +++ b/hw/vfb/meson.build
-@@ -22,6 +22,29 @@ xvfb_server = executable(
+@@ -22,6 +22,29 @@
      install: true,
  )
  
@@ -125,12 +119,9 @@ index 7332866..d67c06e 100644
  install_man(configure_file(
      input: 'man/Xvfb.man',
      output: 'Xvfb.1',
-diff --git a/hw/vfb/xpi.c b/hw/vfb/xpi.c
-new file mode 100644
-index 0000000..c2c2dc0
 --- /dev/null
 +++ b/hw/vfb/xpi.c
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,313 @@
 +/*
 + * Xpi: the IOKit side of Xvfb on the Raspberry Pi 4 xnu kernel (see xpi.h).
 + *
@@ -148,11 +139,17 @@ index 0000000..c2c2dc0
 +#include <dix-config.h>
 +#endif
 +
++#include <dlfcn.h>
 +#include <errno.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
 +#include <fcntl.h>
 +#include <string.h>
 +#include <termios.h>
 +#include <unistd.h>
++#include <sys/ucontext.h>
 +/* Mach headers before X's (misc.h defines min and max) */
 +#include "iokit_lite.h"
 +
@@ -332,11 +329,61 @@ index 0000000..c2c2dc0
 +    input_unlock();
 +}
 +
++/* a crash (or abort) prints where it happened before the server goes: the kernel has no crash reporter */
++static void
++xpiWhere(const char *what, uintptr_t addr)
++{
++    Dl_info info;
++
++    if (dladdr((void *) addr, &info))
++        fprintf(stderr, "Xpi:   %s %#lx = %s+%#lx (%s)\n", what, (unsigned long) addr,
++                info.dli_sname ? info.dli_sname : "?",
++                (unsigned long) (addr - (uintptr_t) (info.dli_saddr ? info.dli_saddr : info.dli_fbase)),
++                info.dli_fname);
++    else
++        fprintf(stderr, "Xpi:   %s %#lx\n", what, (unsigned long) addr);
++}
++
++static void
++xpiCrashed(int sig, siginfo_t *si, void *ctx)
++{
++    ucontext_t *uc = ctx;
++    uintptr_t *fp = (uintptr_t *) uc->uc_mcontext->__ss.__fp;
++    int i;
++
++    fprintf(stderr, "Xpi: CRASH signal %d at address %p\n", sig, si->si_addr);
++    xpiWhere("pc", (uintptr_t) uc->uc_mcontext->__ss.__pc);
++    xpiWhere("lr", (uintptr_t) uc->uc_mcontext->__ss.__lr);
++    for (i = 0; i < 12 && fp != NULL && ((uintptr_t) fp & 7) == 0; i++) {
++        xpiWhere("ret", fp[1]);
++        fp = (uintptr_t *) fp[0];
++    }
++    fflush(stderr);
++    _exit(128 + sig);
++}
++
++static void
++xpiCrashHandler(void)
++{
++    static char altstack[64 * 1024];
++    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
++    struct sigaction sa = { .sa_sigaction = xpiCrashed, .sa_flags = SA_SIGINFO | SA_ONSTACK };
++
++    sigaltstack(&ss, NULL);
++    sigaction(SIGSEGV, &sa, NULL);
++    sigaction(SIGBUS, &sa, NULL);
++    sigaction(SIGILL, &sa, NULL);
++    sigaction(SIGABRT, &sa, NULL);
++    sigaction(SIGFPE, &sa, NULL);
++    sigaction(SIGTRAP, &sa, NULL);
++}
++
 +void
 +xpiInputInit(DeviceIntPtr pointer, DeviceIntPtr keyboard)
 +{
 +    xpiPointer = pointer;
 +    xpiKeyboard = keyboard;
++    xpiCrashHandler();
 +
 +    if (pointerConnect == MACH_PORT_NULL) {
 +        mach_port_t service;
@@ -388,9 +435,6 @@ index 0000000..c2c2dc0
 +{
 +    ErrorF("-kbd tty               read key presses from this tty (raw mode)\n");
 +}
-diff --git a/hw/vfb/xpi.h b/hw/vfb/xpi.h
-new file mode 100644
-index 0000000..1eb609e
 --- /dev/null
 +++ b/hw/vfb/xpi.h
 @@ -0,0 +1,21 @@
@@ -415,11 +459,9 @@ index 0000000..1eb609e
 +void xpiUseMsg(void);
 +
 +#endif
-diff --git a/meson_options.txt b/meson_options.txt
-index b12d521..1e20625 100644
 --- a/meson_options.txt
 +++ b/meson_options.txt
-@@ -136,3 +136,8 @@ option('devel-docs', type: 'combo', choices: ['true', 'false', 'auto'], value: '
+@@ -136,3 +136,8 @@
          description: 'Build development documentation')
  option('docs-pdf', type: 'combo', choices: ['true', 'false', 'auto'], value: 'auto',
          description: 'Whether to build PDF version of documentation. Setting is ignored if documentation is not built.')
