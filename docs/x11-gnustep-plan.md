@@ -65,8 +65,33 @@ dirty rectangles into the framebuffer and XTEST to inject input.
    - **Base userland:** `__gcc_personality_v0` and `__clear_cache` added to `libcompiler_rt` (from compiler-rt).
    - Code that uses its own root class must set `_objc_weak_load` for weak references; gnustep-base's NSObject does.
    - Constant strings need `-fno-constant-cfstrings` (Darwin defaults to CFString constants).
-1. **X server.** Server deps, Xpi patch, xkbcomp + keymaps, fonts. CI: boot with `x11=1`, `Xpi` draws its root
-   weave and an `xsetroot -solid` colour; screendump check.
+1. **X server: done, Xpi draws on the framebuffer and takes the serial pointer.** xorg-server 21.1.15's Xvfb with
+   `userland/x11/xorg-server-xpi.patch` (`hw/vfb/xpi.c`, built with `-DXPI`), its libraries and keymaps from
+   `userland/x11/build-x11.sh`. The SD boot with `x11=1` starts `Xpi :0` from `/etc/rc`, then `xpitest`
+   (`userland/src/xpitest.c`), which paints the root teal and maps an orange window at (100, 100). Three serial
+   mouse reports move the pointer to (812, 534). CI checks the serial lines and the screendump
+   (`tools/check-xpi.py`). What it took:
+   - **`__sincos_stret` / `__sincosf_stret`** in libm (`userland/src/libm_extra.c`): clang on Darwin turns `sin`
+     and `cos` of the same value into one call to them.
+   - **`-Dlisten_local=true`**: Darwin has no abstract sockets, so xtrans's "unix" transport is only an alias.
+     "local" is the real `/tmp/.X11-unix` listener; without it the server had "no listening sockets".
+     `XTRANSDEBUG=1` stays on, so listener errors say why.
+   - **Kernel patch 0052**: under QEMU's 2 GiB and 4 GiB layouts the firmware framebuffer lies inside the RAM the
+     kernel manages. The VM handed its pages out, so other memory overwrote the screen and Xpi died. `pmap_is_bad_ram`
+     now covers the framebuffer: the pages stay in `vm_pages`, which cannot have holes, but never reach a free list.
+   - **`setsid`** in Xpi and xpitest: started with `&` by `/etc/rc`, they were in its process group. When rc exited,
+     that group got SIGHUP. For the X server that means a reset, which closed the framebuffer and turned the console
+     mirror back on.
+   - **Console output ends with rc.** rc is the console's session leader, and when it exits the kernel revokes the
+     tty. No background process's output reaches the serial log after that, not even through a freshly opened
+     `/dev/console` (fbtest's pointer lines are lost the same way). The boot test therefore sends the mouse reports
+     as soon as the log shows `rc: x11 socket`, while rc still runs (`MOUSE_WHEN` in `tools/pi4-qemu-boot.sh`).
+     Later phases that check a client's output must do the same, or read it some other way.
+   - Diagnostics on the console: Xpi logs its first pointer report and, every minute, its poll and report counts and
+     pointer position; xpitest logs a heartbeat. Both are only visible while rc runs. Xpi also has a crash handler
+     (signal, pc, lr, frames resolved with `dladdr`) on stderr.
+   - CI (`userland-boot`, SD boot): `Xpi: framebuffer 1024x768`, `xpitest: XPITEST-PASS`, `tools/check-xpi.py`
+     (10 probes) and `xpitest: pointer at 812 534` (three reports of (100, 50) from the centre, no acceleration).
 2. **Clients and Window Maker.** libX11 stack, Window Maker; CI: screendump shows the Window Maker dock tile at its
    fixed position, and a pointer move (injected serial mouse packets) moves the X cursor.
 3. **GNUstep.** libffi, gnustep-make/base/gui/back; CI: a test app opens a window with a known title and colour
