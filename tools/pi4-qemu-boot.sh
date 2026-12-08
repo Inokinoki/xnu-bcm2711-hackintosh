@@ -44,12 +44,18 @@ $CC -nostdlib -static -T "$HERE/loader/link.ld" -o "$OUT/loader.elf" "$OUT/start
 # the root is MBR partition N of the card (boot-arg sdpart=N) instead of the whole card.
 # CMDLINE overrides the default boot-args.
 set -- "$KERNEL" "$OUT/payload.bin" --mem-size "$MEM_SIZE"
+# Spinlock timeouts: xnu's defaults are timebase ticks sized for Apple's 24 MHz (0.25 s, ticket locks 0.125 s);
+# at the Pi's 54 MHz they are 0.11 s and 55 ms. Emulated cores are host threads, and a host with fewer cores than
+# the guest deschedules a lock holder for longer than that, so a ticket-lock waiter panics ("Ticket spinlock ...
+# timeout", seen in CI with cpus=4 on a 3-core runner). With SMP, wait up to 10 s (spin) and 5 s (ticket).
+LOCK_ARGS=
+[ "$CPUS" -le 1 ] || LOCK_ARGS=" slto_us=10000000 tlto_us=5000000"
 if [ -n "${RAMDISK:-}" ]; then
     set -- "$@" --ramdisk "$RAMDISK"
-    : "${CMDLINE:=debug=0xc serial=3 cpus=$CPUS wdt=-1 keepsyms=1 kt_fixed_zones=120 -noprogress rd=md0}"
+    : "${CMDLINE:=debug=0xc serial=3 cpus=$CPUS$LOCK_ARGS wdt=-1 keepsyms=1 kt_fixed_zones=120 -noprogress rd=md0}"
 fi
 if [ -n "${SDIMG:-}" ]; then
-    : "${CMDLINE:=debug=0xc serial=3 cpus=$CPUS wdt=-1 keepsyms=1 kt_fixed_zones=120 -noprogress rd=sdroot0${SDPART:+ sdpart=$SDPART}}"
+    : "${CMDLINE:=debug=0xc serial=3 cpus=$CPUS$LOCK_ARGS wdt=-1 keepsyms=1 kt_fixed_zones=120 -noprogress rd=sdroot0${SDPART:+ sdpart=$SDPART}}"
 fi
 # EXTRA_BOOTARGS is appended to the default boot-args (e.g. fbtest=1)
 [ -n "${CMDLINE:-}" ] && [ -n "${EXTRA_BOOTARGS:-}" ] && CMDLINE="$CMDLINE $EXTRA_BOOTARGS"
