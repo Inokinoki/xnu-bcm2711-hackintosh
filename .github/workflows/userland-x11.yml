@@ -18,9 +18,11 @@ on:
       - "tools/check-arm64-plain.sh"
       - ".github/workflows/userland-x11.yml"
 
+# no cancel-in-progress: a workflow_run event after a failed base build would start a run that is skipped at once
+# and still cancel the real one
 concurrency:
   group: userland-x11-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
