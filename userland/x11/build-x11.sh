@@ -106,7 +106,8 @@ if [ ! -f "$WORK/src/xorg-server-21.1.15/hw/vfb/xpi.c" ]; then
 	(cd "$WORK/src/xorg-server-21.1.15" && patch -p1 < "$HERE/x11/xorg-server-xpi.patch")
 fi
 # Xvfb and Xpi only; no GLX, DRI, MIT-SHM (SysV shared memory is untested here), XDMCP or input thread; fonts are
-# the built-in ones; compiled keymaps go to /tmp
+# the built-in ones; compiled keymaps go to /tmp. XTRANSDEBUG=1: xtrans reports why a listener fails (errno)
+(export CFLAGS="$CFLAGS -DXTRANSDEBUG=1"
 ms xorg-server-21.1.15 \
 	-Dxorg=false -Dxephyr=false -Dxnest=false -Dxwin=false -Dxquartz=false -Dxvfb=true \
 	-Dglx=false -Dglamor=false -Ddri1=false -Ddri2=false -Ddri3=false -Ddrm=false \
@@ -117,7 +118,7 @@ ms xorg-server-21.1.15 \
 	-Dsha1=CommonCrypto -Dlisten_tcp=false -Dlisten_local=false -Dlisten_unix=true \
 	-Ddefault_font_path=built-ins \
 	-Dxkb_dir=$X/share/X11/xkb -Dxkb_bin_dir=$X/bin -Dxkb_output_dir=/tmp \
-	-Dxpi_iokit="$WORK/iokit/libiokit-lite.a" -Dxpi_iokit_include="$HERE/src/iokit-lite"
+	-Dxpi_iokit="$WORK/iokit/libiokit-lite.a" -Dxpi_iokit_include="$HERE/src/iokit-lite")
 
 # test client
 clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \
