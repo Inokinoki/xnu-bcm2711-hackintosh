@@ -16,7 +16,7 @@ make -C "$WORK/openlibm" -j4 libopenlibm.a ARCH=aarch64 OS=Darwin USECLANG=1 USE
 	CC="$(xcrun -f clang) -target arm64-apple-macos13.0 -mcpu=cortex-a72 -isysroot $SDK" AR="$(xcrun -f ar)"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-xcrun clang -target arm64-apple-macos13.0 -mcpu=cortex-a72 -Os -isysroot "$SDK" -I"$WORK/openlibm/include" -c "$HERE/src/libm_extra.c" -o "$WORK/libm_extra.o"
+xcrun clang -target arm64-apple-macos13.0 -mcpu=cortex-a72 -Os -fno-builtin -isysroot "$SDK" -I"$WORK/openlibm/include" -c "$HERE/src/libm_extra.c" -o "$WORK/libm_extra.o"
 xcrun clang -target arm64-apple-macos13.0 -mcpu=cortex-a72 -isysroot "$SDK" -dynamiclib -nostdlib \
 	-install_name /usr/lib/system/libsystem_m.dylib -umbrella System -compatibility_version 1 -current_version 3252 \
 	-L"$OUT/usr/lib/system" -lsystem_kernel -lsystem_c -lcompiler_rt \

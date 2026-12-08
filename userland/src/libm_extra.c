@@ -11,6 +11,16 @@ long double ldexpl(long double x, int n) { return scalbn(x, n); }
 long double scalbnl(long double x, int n) { return scalbn(x, n); }
 
 /*
+ * clang on Darwin turns sin(x) and cos(x) of the same x into one call of these (Apple libm entry points). The
+ * struct of two doubles (floats) is returned in d0/d1 (s0/s1), as Apple's are. This file is built with
+ * -fno-builtin (userland/build-libm.sh), or the sin and cos below would become a call to __sincos_stret again.
+ */
+struct __float2 { float __sinval, __cosval; };
+struct __double2 { double __sinval, __cosval; };
+struct __float2 __sincosf_stret(float x) { struct __float2 r = { sinf(x), cosf(x) }; return r; }
+struct __double2 __sincos_stret(double x) { struct __double2 r = { sin(x), cos(x) }; return r; }
+
+/*
  * <fenv.h> on arm64 Darwin: fenv_t is { __fpsr, __fpcr }, the exception flags live in FPSR and the rounding mode
  * in FPCR bits 23:22. openlibm has no aarch64 fenv for Darwin and Apple's libm is closed.
  */
