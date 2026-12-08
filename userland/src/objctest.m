@@ -21,7 +21,49 @@
 #include <string.h>
 #include <unwind.h>
 
+#include <signal.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
 static int failures;
+
+static void
+where(const char *what, uintptr_t addr)
+{
+	Dl_info info;
+	if (dladdr((void *)addr, &info)) {
+		printf("objctest:   %s %#lx = %s+%#lx (%s, base %p)\n", what, (unsigned long)addr,
+		    info.dli_sname ? info.dli_sname : "?",
+		    (unsigned long)(addr - (uintptr_t)(info.dli_saddr ? info.dli_saddr : info.dli_fbase)),
+		    info.dli_fname, info.dli_fbase);
+	} else {
+		printf("objctest:   %s %#lx (no image)\n", what, (unsigned long)addr);
+	}
+}
+
+/* a crash prints where it happened, then the process exits */
+static void
+crashed(int sig, siginfo_t *si, void *ctx)
+{
+	ucontext_t *uc = ctx;
+	printf("objctest: CRASH signal %d at address %p\n", sig, si->si_addr);
+	where("pc", (uintptr_t)uc->uc_mcontext->__ss.__pc);
+	where("lr", (uintptr_t)uc->uc_mcontext->__ss.__lr);
+	uintptr_t *fp = (uintptr_t *)uc->uc_mcontext->__ss.__fp;
+	for (int i = 0; i < 6 && fp != NULL && ((uintptr_t)fp & 7) == 0; i++) {
+		where("ret", fp[1]);
+		fp = (uintptr_t *)fp[0];
+	}
+	fflush(stdout);
+	_exit(128 + sig);
+}
+
+static void
+running(const char *name)
+{
+	printf("objctest: running %s\n", name);
+	fflush(stdout);
+}
 
 static void
 check(const char *name, int ok)
@@ -160,6 +202,14 @@ int
 main(void)
 {
 	printf("objctest: start\n");
+	static char altstack[64 * 1024];
+	stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
+	sigaltstack(&ss, NULL);
+	struct sigaction sa = { .sa_sigaction = crashed, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	sigaction(SIGABRT, &sa, NULL);
 
 	Counter *c = [Counter new];
 	check("message send", [c answer] == 40);
@@ -200,14 +250,19 @@ main(void)
 	check("associated object", objc_getAssociatedObject(c, &key) == s);
 
 	/* weak references are cleared when the object goes away */
+	running("weak: store");
 	id weak = nil;
 	Counter *w = [Counter new];
 	objc_storeWeak(&weak, w);
+	running("weak: load");
 	int before = objc_loadWeak(&weak) == w;
+	running("weak: release");
 	[w release];
+	running("weak: load after release");
 	check("weak reference", before && objc_loadWeak(&weak) == nil);
 
 	/* four threads sending messages under @synchronized */
+	running("threads");
 	pthread_t t[4];
 	c->count = 0;
 	for (int i = 0; i < 4; i++) {
@@ -219,10 +274,12 @@ main(void)
 	check("threads and @synchronized", c->count == 400000);
 
 	/* exceptions last: a failure there aborts the process */
+	running("backtrace");
 	backtrace_here();
 	check("unwinder walks the stack", frames >= 3);
 	objc_setUncaughtExceptionHandler(uncaught);
 	int caught_any = 0;
+	running("exceptions");
 	@try {
 		@throw [Boom new];
 	} @catch (id e) {
