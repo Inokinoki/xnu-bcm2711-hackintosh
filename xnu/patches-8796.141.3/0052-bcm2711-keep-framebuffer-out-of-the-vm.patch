@@ -1,0 +1,55 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 34e0f78..ce749bf 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2579,6 +2579,15 @@ pmap_virtual_region(
+ static unsigned int avail_page_count = 0;
+ static bool need_ram_ranges_init = true;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/*
++ * BCM2711: the framebuffer the firmware allocated (boot_args Video, set by the loader) can lie inside the
++ * kernel's RAM window (QEMU raspi4b and RAM layouts that reach over the GPU memory). Its pages are never handed
++ * to the VM: they are the screen, which the console and the BCM2837Framebuffer user client write.
++ */
++static pmap_paddr_t fb_hole_start = 0, fb_hole_end = 0;
++#endif
++
+ 
+ /**
+  * Checks to see if a given page is in
+@@ -2611,6 +2620,22 @@ initialize_ram_ranges(void)
+ 	assert(end == (end & ~PAGE_MASK));
+ 	avail_page_count = atop(end - first);
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (BootArgs->Video.v_baseAddr != 0 && BootArgs->Video.v_rowBytes != 0 && BootArgs->Video.v_height != 0) {
++		pmap_paddr_t fb = (pmap_paddr_t)BootArgs->Video.v_baseAddr;
++		pmap_paddr_t s = trunc_page(fb);
++		pmap_paddr_t e = round_page(fb + (pmap_paddr_t)BootArgs->Video.v_rowBytes * BootArgs->Video.v_height);
++
++		if (s < end && e > first) {
++			fb_hole_start = (s > first) ? s : first;
++			fb_hole_end = (e < end) ? e : end;
++			avail_page_count -= (unsigned int)atop(fb_hole_end - fb_hole_start);
++			kprintf("pmap: framebuffer 0x%llx-0x%llx kept out of the VM\n",
++			    (unsigned long long)fb_hole_start, (unsigned long long)fb_hole_end);
++		}
++	}
++#endif
++
+ 	need_ram_ranges_init = false;
+ }
+ 
+@@ -2653,6 +2678,11 @@ pmap_next_page(
+ 	}
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (first_avail >= fb_hole_start && first_avail < fb_hole_end) {
++		first_avail = fb_hole_end;
++	}
++#endif
+ 	if (first_avail != avail_end) {
+ 		*pnum = (ppnum_t)atop(first_avail);
+ 		first_avail += PAGE_SIZE;
