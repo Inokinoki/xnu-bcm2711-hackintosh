@@ -20,6 +20,8 @@ LIBOBJC2_COMMIT=e877e782fb965c4e870d2ecf6aff58dddc6290ae
 ROBINMAP_TAG=v1.4.0
 
 TARGET_FLAGS="-mcpu=cortex-a72"
+# LIBOBJC2_DEBUG_EH=1: libobjc2's exception-handling trace on stderr (personality and throw decisions)
+[ -z "${LIBOBJC2_DEBUG_EH:-}" ] || TARGET_FLAGS="$TARGET_FLAGS -DDEBUG_EXCEPTIONS"
 # Objective-C goes through objc-cc (clang's GNU runtime code generation emits COMDATs, which Mach-O lacks)
 mkdir -p "$WORK/bin"
 ln -sf "$HERE/x11/objc-cc" "$WORK/bin/objc-cc"
@@ -64,3 +66,7 @@ clang -target arm64-apple-macos13.0 "$WORK/objctest.o" -L"$OUT$PREFIX/lib" -lobj
 
 find "$OUT$PREFIX" -type f | sort
 otool -L "$OUT$PREFIX/bin/objctest" "$OUT$PREFIX"/lib/libobjc*.dylib
+# exception tables: personality and LSDA of main, unwind info of objc_exception_throw
+xcrun llvm-objdump --unwind-info "$OUT$PREFIX/bin/objctest" | head -40 || true
+nm -m "$OUT$PREFIX/bin/objctest" | grep -Ei "personality|eh_typename|objc_exception" || true
+xcrun llvm-objdump --unwind-info "$OUT$PREFIX"/lib/libobjc.*.*.dylib | grep -c "start:" || true

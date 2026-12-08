@@ -12,10 +12,14 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <objc/objc-arc.h>
+#include <objc/objc-exception.h>
 #include <Block.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unwind.h>
 
 static int failures;
 
@@ -106,6 +110,40 @@ runtime_answer(id self, SEL _cmd)
 	return 5;
 }
 
+/* the unwinder must find unwind info for every frame: objctest, libobjc, libdyld (start) */
+static int frames;
+
+static _Unwind_Reason_Code
+count_frame(struct _Unwind_Context *ctx, void *arg)
+{
+	uintptr_t ip = _Unwind_GetIP(ctx);
+	Dl_info info;
+	if (frames < 8) {
+		printf("objctest:   frame %d ip %#lx %s\n", frames, (unsigned long)ip,
+		    dladdr((void *)ip, &info) && info.dli_sname ? info.dli_sname : "?");
+	}
+	frames++;
+	return _URC_NO_REASON;
+}
+
+static void __attribute__((noinline))
+backtrace_here(void)
+{
+	frames = 0;
+	_Unwind_Reason_Code r = _Unwind_Backtrace(count_frame, NULL);
+	printf("objctest:   _Unwind_Backtrace -> %d after %d frames\n", r, frames);
+}
+
+static void
+uncaught(id exception)
+{
+	printf("objctest: exceptions FAILED: no handler found for %p (class %s)\n", exception,
+	    class_getName(object_getClass(exception)));
+	printf("objctest: %d checks failed before this\n", failures);
+	fflush(stdout);
+	exit(3);
+}
+
 static void *
 thread_main(void *arg)
 {
@@ -161,23 +199,6 @@ main(void)
 	objc_setAssociatedObject(c, &key, s, OBJC_ASSOCIATION_ASSIGN);
 	check("associated object", objc_getAssociatedObject(c, &key) == s);
 
-	/* exceptions: unwinding through a frame, catch by class, finally */
-	int finally_ran = 0, caught = 0;
-	@try {
-		@try {
-			Boom *b = [Boom new];
-			b->code = 17;
-			@throw b;
-		} @finally {
-			finally_ran = 1;
-		}
-	} @catch (Counter *wrong) {
-		caught = -1;
-	} @catch (Boom *b) {
-		caught = b->code;
-	}
-	check("exceptions", caught == 17 && finally_ran);
-
 	/* weak references are cleared when the object goes away */
 	id weak = nil;
 	Counter *w = [Counter new];
@@ -196,6 +217,33 @@ main(void)
 		pthread_join(t[i], NULL);
 	}
 	check("threads and @synchronized", c->count == 400000);
+
+	/* exceptions last: a failure there aborts the process */
+	backtrace_here();
+	check("unwinder walks the stack", frames >= 3);
+	objc_setUncaughtExceptionHandler(uncaught);
+	int caught_any = 0;
+	@try {
+		@throw [Boom new];
+	} @catch (id e) {
+		caught_any = 1;
+	}
+	check("exceptions (catch id)", caught_any);
+	int finally_ran = 0, caught = 0;
+	@try {
+		@try {
+			Boom *b = [Boom new];
+			b->code = 17;
+			@throw b;
+		} @finally {
+			finally_ran = 1;
+		}
+	} @catch (Counter *wrong) {
+		caught = -1;
+	} @catch (Boom *b) {
+		caught = b->code;
+	}
+	check("exceptions (catch by class, finally)", caught == 17 && finally_ran);
 
 	if (failures == 0) {
 		printf("objctest: OBJCTEST-PASS\n");
