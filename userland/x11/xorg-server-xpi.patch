@@ -121,7 +121,7 @@
      output: 'Xvfb.1',
 --- /dev/null
 +++ b/hw/vfb/xpi.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,353 @@
 +/*
 + * Xpi: the IOKit side of Xvfb on the Raspberry Pi 4 xnu kernel (see xpi.h).
 + *
@@ -142,6 +142,7 @@
 +#include <dlfcn.h>
 +#include <errno.h>
 +#include <signal.h>
++#include <stdarg.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -232,6 +233,29 @@
 +
 +#define POINTER_POLL_MS 20
 +
++/* A line on a freshly opened /dev/console: once /etc/rc ends, the console login revokes the tty that stderr came
++ * from, and the pointer only moves after that (the boot test injects its reports late). */
++static void
++xpiConsole(const char *fmt, ...)
++{
++    char line[160];
++    va_list ap;
++    int n, fd;
++
++    va_start(ap, fmt);
++    n = vsnprintf(line, sizeof line, fmt, ap);
++    va_end(ap);
++    if (n <= 0)
++        return;
++    if (n >= (int) sizeof line)
++        n = sizeof line - 1;
++    fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++    if (fd >= 0) {
++        (void) write(fd, line, n);
++        close(fd);
++    }
++}
++
 +static CARD32
 +xpiPointerPoll(OsTimerPtr timer, CARD32 now, void *arg)
 +{
@@ -239,16 +263,25 @@
 +    uint32_t n = 4;
 +    ValuatorMask mask;
 +
++    static unsigned polls, reports;
++
 +    if (!xpiPointer || !xpiPointer->enabled)
 +        return POINTER_POLL_MS;
++    if (++polls % (60000 / POINTER_POLL_MS) == 0) {
++        int x, y;
++
++        miPointerGetPosition(xpiPointer, &x, &y);
++        xpiConsole("Xpi: %u polls, %u pointer reports, pointer at %d %d\n", polls, reports, x, y);
++    }
 +    input_lock();
 +    while (iol_call(pointerConnect, 0, NULL, 0, r, &n) == KERN_SUCCESS && n == 4 && r[0]) {
 +        int dx = (int) (int64_t) r[1], dy = (int) (int64_t) r[2];
 +        unsigned buttons = (unsigned) r[3], changed = buttons ^ pointerButtons;
 +
 +        n = 4;
++        reports++;
 +        if (!pointerReported) {
-+            ErrorF("Xpi: first pointer report dx %d dy %d buttons %u\n", dx, dy, buttons);
++            xpiConsole("Xpi: first pointer report dx %d dy %d buttons %u\n", dx, dy, buttons);
 +            pointerReported = TRUE;
 +        }
 +        if (dx || dy) {

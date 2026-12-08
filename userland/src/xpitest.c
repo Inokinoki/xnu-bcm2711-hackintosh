@@ -9,10 +9,35 @@
  * X protocol). Pixel values are written as they are: the screen is depth 24 TrueColor, 0x00RRGGBB.
  */
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+
+/* A line on a freshly opened /dev/console: once /etc/rc ends, the console login revokes the tty that stdout came
+ * from and writes to it are lost (the boot test injects its pointer motion after that). */
+static void
+console(const char *fmt, ...)
+{
+	char line[128];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof line, fmt, ap);
+	va_end(ap);
+	if (n <= 0)
+		return;
+	if (n >= (int)sizeof line)
+		n = sizeof line - 1;
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) {
+		write(fd, line, n);
+		close(fd);
+	} else {
+		fputs(line, stdout);
+		fflush(stdout);
+	}
+}
 
 int
 main(void)
@@ -42,26 +67,19 @@ main(void)
 	fflush(stdout);
 
 	int lx = -1, ly = -1;
-	for (;;) {
+	for (unsigned t = 1;; t++) {
 		Window r, c;
 		int x, y, wx, wy;
 		unsigned m;
-		if (XQueryPointer(d, root, &r, &c, &x, &y, &wx, &wy, &m) && (x != lx || y != ly)) {
-			/* a fresh /dev/console each time: once /etc/rc ends, the console login revokes the tty that
-			 * stdout came from and writes to it are lost (the injected motion comes after that) */
-			char line[64];
-			int n = snprintf(line, sizeof line, "xpitest: pointer at %d %d\n", x, y);
-			int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
-			if (fd >= 0) {
-				write(fd, line, n);
-				close(fd);
-			} else {
-				fputs(line, stdout);
-				fflush(stdout);
-			}
+		if (!XQueryPointer(d, root, &r, &c, &x, &y, &wx, &wy, &m))
+			x = y = -1;
+		if (x != lx || y != ly) {
+			console("xpitest: pointer at %d %d\n", x, y);
 			lx = x;
 			ly = y;
 		}
+		if (t % 300 == 0)       /* every minute: still connected and where the pointer is */
+			console("xpitest: alive, pointer at %d %d\n", x, y);
 		usleep(200000);
 	}
 }
