@@ -1,55 +1,80 @@
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 34e0f78..ce749bf 100644
+index 34e0f78..bfb14b2 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -2579,6 +2579,15 @@ pmap_virtual_region(
- static unsigned int avail_page_count = 0;
- static bool need_ram_ranges_init = true;
- 
+@@ -2586,11 +2586,32 @@ static bool need_ram_ranges_init = true;
+  *
+  * @param ppn page number to check
+  */
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
 +/*
 + * BCM2711: the framebuffer the firmware allocated (boot_args Video, set by the loader) can lie inside the
-+ * kernel's RAM window (QEMU raspi4b and RAM layouts that reach over the GPU memory). Its pages are never handed
-+ * to the VM: they are the screen, which the console and the BCM2837Framebuffer user client write.
++ * kernel's RAM window (QEMU raspi4b's 2 GiB and 4 GiB layouts). Its pages are the screen, which the console
++ * and the BCM2837Framebuffer user client write: pmap_startup keeps them in vm_pages (it needs no holes) but
++ * never puts them on a free list, as it does with bad RAM.
 + */
-+static pmap_paddr_t fb_hole_start = 0, fb_hole_end = 0;
-+#endif
++bool
++pmap_is_bad_ram(ppnum_t ppn)
++{
++	pmap_paddr_t fb = (pmap_paddr_t)BootArgs->Video.v_baseAddr;
++	pmap_paddr_t pa = ptoa(ppn);
 +
++	if (fb == 0 || BootArgs->Video.v_rowBytes == 0 || BootArgs->Video.v_height == 0) {
++		return false;
++	}
++	return pa >= trunc_page(fb) &&
++	       pa < round_page(fb + (pmap_paddr_t)BootArgs->Video.v_rowBytes * BootArgs->Video.v_height);
++}
++#else
+ bool
+ pmap_is_bad_ram(__unused ppnum_t ppn)
+ {
+ 	return false;
+ }
++#endif
  
  /**
-  * Checks to see if a given page is in
-@@ -2611,6 +2620,22 @@ initialize_ram_ranges(void)
- 	assert(end == (end & ~PAGE_MASK));
- 	avail_page_count = atop(end - first);
- 
-+#if defined(ARM64_BOARD_CONFIG_BCM2837)
-+	if (BootArgs->Video.v_baseAddr != 0 && BootArgs->Video.v_rowBytes != 0 && BootArgs->Video.v_height != 0) {
-+		pmap_paddr_t fb = (pmap_paddr_t)BootArgs->Video.v_baseAddr;
-+		pmap_paddr_t s = trunc_page(fb);
-+		pmap_paddr_t e = round_page(fb + (pmap_paddr_t)BootArgs->Video.v_rowBytes * BootArgs->Video.v_height);
-+
-+		if (s < end && e > first) {
-+			fb_hole_start = (s > first) ? s : first;
-+			fb_hole_end = (e < end) ? e : end;
-+			avail_page_count -= (unsigned int)atop(fb_hole_end - fb_hole_start);
-+			kprintf("pmap: framebuffer 0x%llx-0x%llx kept out of the VM\n",
-+			    (unsigned long long)fb_hole_start, (unsigned long long)fb_hole_end);
-+		}
+  * Prepare bad ram pages to be skipped.
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 6394730..ceb0499 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -667,6 +667,7 @@ vm_get_delayed_page(int grab_options)
+ 	/*
+ 	 * Get a new page if we have one.
+ 	 */
++retry:
+ 	vm_free_page_lock();
+ 	if (vm_delayed_count == 0) {
+ 		vm_free_page_unlock();
+@@ -694,6 +695,11 @@ vm_get_delayed_page(int grab_options)
+ 	vm_page_init(p, pnum, FALSE);
+ 	++vm_pages_count;
+ 	++vm_page_pages;
++	if (pmap_is_bad_ram(pnum)) {
++		/* kept by the pmap: it stays in vm_pages (no holes there), counted wired, and is never handed out */
++		vm_free_page_unlock();
++		goto retry;
 +	}
-+#endif
-+
- 	need_ram_ranges_init = false;
- }
+ 	vm_free_page_unlock();
  
-@@ -2653,6 +2678,11 @@ pmap_next_page(
+ 	/*
+@@ -1570,7 +1576,7 @@ pmap_startup(
+ 		if (fill) {
+ 			fillPage(phys_page, fillval);
+ 		}
+-		if (vm_himemory_mode) {
++		if (vm_himemory_mode && !pmap_is_bad_ram(phys_page)) {
+ 			vm_page_release_startup(&vm_pages[i]);
+ 		}
  	}
+@@ -1578,7 +1584,8 @@ pmap_startup(
  
- 
-+#if defined(ARM64_BOARD_CONFIG_BCM2837)
-+	if (first_avail >= fb_hole_start && first_avail < fb_hole_end) {
-+		first_avail = fb_hole_end;
-+	}
-+#endif
- 	if (first_avail != avail_end) {
- 		*pnum = (ppnum_t)atop(first_avail);
- 		first_avail += PAGE_SIZE;
+ 	if (!vm_himemory_mode) {
+ 		do {
+-			if (!VMP_ERROR_GET(&vm_pages[--i])) {               /* skip retired pages */
++			if (!VMP_ERROR_GET(&vm_pages[--i]) &&               /* skip retired pages */
++			    !pmap_is_bad_ram(VM_PAGE_GET_PHYS_PAGE(&vm_pages[i]))) {      /* and ones the pmap keeps */
+ 				vm_page_release_startup(&vm_pages[i]);
+ 			}
+ 		} while (i != 0);
