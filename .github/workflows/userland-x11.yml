@@ -49,9 +49,7 @@ jobs:
           cmake --version | head -1
 
       - name: libobjc2 and objctest
-        env:
-          # phase 0 debugging: libobjc2's exception trace on the console
-          LIBOBJC2_DEBUG_EH: "1"
+        # LIBOBJC2_DEBUG_EH=1 in env: libobjc2's exception trace on the console
         run: userland/x11/build-libobjc2.sh build/x11/work build/x11/root
 
       - name: Base root (latest successful userland-arm64 run)

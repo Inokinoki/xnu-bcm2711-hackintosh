@@ -47,10 +47,24 @@ dirty rectangles into the framebuffer and XTEST to inject input.
 
 ## Phases
 
-0. **Runtime spike.** Build libobjc2 for `arm64-apple-macos13.0` (gnustep-1.9 ABI, which registers classes from
-   constructors and so does not depend on ELF sections; its aarch64 `objc_msgSend` assembly needs Mach-O symbol
-   names) and run a Hello-NSObject on QEMU. If that stalls, try Apple's open-source objc4 with gnustep-base's
-   Apple-runtime path. Decides the runtime before anything depends on it.
+0. **Runtime spike: done, libobjc2 works.** libobjc2 v2.3 for `arm64-apple-macos13.0`
+   (`userland/x11/build-libobjc2.sh`, workflow `userland-x11`, installed in `/usr/GNUstep`); `objctest` passes on
+   QEMU with 4 cores: message sends, super, categories, protocols, classes made at run time, block IMPs (trampolines
+   mapped executable at run time), associated objects, weak references, `@synchronized` from four threads,
+   `@try`/`@catch`/`@finally`. What it took:
+   - **gnustep-1.9 ABI** everywhere, the runtime's own sources included: gnustep-2.0 finds its metadata through
+     ELF/COFF section bounds, which Mach-O does not have.
+   - **`userland/x11/objc-cc`**: clang's GNU runtime code generation puts selector names in COMDATs, which the Mach-O
+     backend refuses; the wrapper compiles Objective-C to IR, drops the COMDATs (the strings stay linkonce_odr, weak
+     definitions on Mach-O) and compiles the IR. Every GNUstep Objective-C compile must go through it.
+   - **Patch** (`userland/x11/libobjc2-darwin.patch`): `@PAGE`/`@PAGEOFF` relocations in the aarch64
+     `objc_msgSend`; the blocks runtime is libSystem's (Apple's libclosure has `_Block_use_RR2`).
+   - **`NO_OBJCXX`**: libobjc2's probe of the C++ exception class (a C++ exception thrown through a trampoline whose
+     personality is renamed in generated assembly) is not caught on Mach-O, although plain C++ exceptions work
+     (`cxxtest`). Objective-C and C++ exceptions therefore do not interoperate; GNUstep does not need that.
+   - **Base userland:** `__gcc_personality_v0` and `__clear_cache` added to `libcompiler_rt` (from compiler-rt).
+   - Code that uses its own root class must set `_objc_weak_load` for weak references; gnustep-base's NSObject does.
+   - Constant strings need `-fno-constant-cfstrings` (Darwin defaults to CFString constants).
 1. **X server.** Server deps, Xpi patch, xkbcomp + keymaps, fonts. CI: boot with `x11=1`, `Xpi` draws its root
    weave and an `xsetroot -solid` colour; screendump check.
 2. **Clients and Window Maker.** libX11 stack, Window Maker; CI: screendump shows the Window Maker dock tile at its

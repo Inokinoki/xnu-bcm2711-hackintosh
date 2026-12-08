@@ -153,8 +153,9 @@ runtime_answer(id self, SEL _cmd)
 	return 5;
 }
 
-/* the unwinder must find unwind info for every frame: objctest, libobjc, libdyld (start) */
+/* the unwinder must find unwind info for objctest's frames; the walk ends at main (dyld's start has none) */
 static int frames;
+static _Unwind_Reason_Code backtrace_result;
 
 static _Unwind_Reason_Code
 count_frame(struct _Unwind_Context *ctx, void *arg)
@@ -173,8 +174,8 @@ static void __attribute__((noinline))
 backtrace_here(void)
 {
 	frames = 0;
-	_Unwind_Reason_Code r = _Unwind_Backtrace(count_frame, NULL);
-	printf("objctest:   _Unwind_Backtrace -> %d after %d frames\n", r, frames);
+	backtrace_result = _Unwind_Backtrace(count_frame, NULL);
+	printf("objctest:   _Unwind_Backtrace -> %d after %d frames\n", backtrace_result, frames);
 }
 
 static void
@@ -292,7 +293,7 @@ main(void)
 	/* exceptions last: a failure there aborts the process */
 	running("backtrace");
 	backtrace_here();
-	check("unwinder walks the stack", frames >= 3);
+	check("unwinder walks the stack", frames >= 2 && backtrace_result == _URC_END_OF_STACK);
 	objc_setUncaughtExceptionHandler(uncaught);
 	int caught_any = 0;
 	running("exceptions");

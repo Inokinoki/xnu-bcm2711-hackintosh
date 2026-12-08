@@ -221,6 +221,9 @@ jobs:
           grep -q "semtest: message from child -> 0 id 4242 (child status 0)" build/qemu/uart1.log
           grep -q "uid=0(root)" build/qemu/uart1.log
           # GNUstep's Objective-C runtime (userland-x11, docs/x11-gnustep-plan.md phase 0), when that root was merged
+          if [ -f build/root/usr/GNUstep/bin/cxxtest ]; then
+            grep -q "cxxtest: CXXTEST-PASS" build/qemu/uart1.log
+          fi
           if [ -f build/root/usr/GNUstep/bin/objctest ]; then
             grep "objctest:" build/qemu/uart1.log || true
             grep -q "objctest: OBJCTEST-PASS" build/qemu/uart1.log
