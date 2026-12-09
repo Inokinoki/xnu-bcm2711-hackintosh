@@ -34,7 +34,8 @@ mkdir -p "$WORK/src" "$WORK/build" "$WORK/pc" "$WORK/tarballs"
 grep -v '^#' "$HERE/x11/sources.txt" | while read -r name url sum; do
 	[ -n "$name" ] || continue
 	t="$WORK/tarballs/${url##*/}"
-	[ -f "$t" ] || curl -fsSL --retry 3 -o "$t" "$url"
+	# --retry-all-errors: download.osgeo.org (libtiff) answers 500 now and then
+	[ -f "$t" ] || curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$t" "$url" || { echo "download failed: $url"; exit 1; }
 	echo "$sum  $t" | shasum -a 256 -c - >/dev/null || { echo "sha256 mismatch: $t"; exit 1; }
 	[ -d "$WORK/src/$name" ] || tar -xf "$t" -C "$WORK/src"
 done
