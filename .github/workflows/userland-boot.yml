@@ -19,6 +19,7 @@ on:
     paths:
       - "tools/mkroot.sh"
       - "tools/pi4-qemu-boot.sh"
+      - "tools/check-xpi.py"
       - "tools/mkpi_payload.py"
       - "tools/mksdimage.py"
       - "tools/mksdcard.sh"

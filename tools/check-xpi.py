@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Check a QEMU screendump (PPM, P6) of the Xpi X server running userland/src/xpitest.c.
+"""Check a QEMU screendump (PPM, P6) of the Xpi X server running Window Maker and userland/src/xpitest.c.
 
   check-xpi.py SCREEN.ppm
 
-xpitest paints the root window teal (0, 128, 128) and maps an orange (255, 128, 0) window at (100, 100),
-300x200. Probes avoid the screen centre and (812, 534), where the X cursor is before and after the injected
-pointer motion. Exits 1 and prints the mismatches; a swapped red and blue channel is reported as such.
+What the screen must show (docs/x11-gnustep-plan.md, phases 1 and 2):
+- Window Maker's workspace background, solid (80, 80, 117) (its default WorkspaceBack, rgb:50/50/75, set by
+  wmsetbg);
+- the Dock's top tile at (w - 64, 0), 64x64, with the default IconBack, a diagonal gradient from rgb:a6/a6/b6 to
+  rgb:51/55/61 (probed at its edges, clear of the Window Maker logo in the middle, which needs libtiff);
+- xpitest's orange (255, 128, 0) window at (100, 100), 300x200;
+- the X cursor (Window Maker's root cursor, black and white) at (812, 534), where three injected serial mouse
+  reports of (100, 50) take it from the centre, and nothing left at the centre.
+The Clip (top left) is not probed: its workspace name depends on the font. Exits 1 and prints the mismatches; a
+swapped red and blue channel is reported as such.
 """
 import sys
 
@@ -21,19 +28,32 @@ def read_ppm(path):
 def main():
     w, h, px = read_ppm(sys.argv[1])
     at = lambda x, y: tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3])
-    teal, orange = (0, 128, 128), (255, 128, 0)
-    expect = {
-        (20, 20): teal, (w - 20, 20): teal, (20, h - 20): teal, (w - 20, h - 20): teal, (600, 650): teal,
-        (99, 150): teal, (400, 150): teal,                        # just outside the window's left and right edges
+    root, orange = (80, 80, 117), (255, 128, 0)
+    exact = {
+        (200, 20): root, (w - 200, 20): root, (20, h - 20): root, (w - 20, h - 20): root, (600, 650): root,
+        (99, 150): root, (400, 150): root,                        # just outside the window's left and right edges
         (100, 100): orange, (399, 299): orange, (250, 200): orange,
     }
-    bad = [(p, at(*p), c) for p, c in expect.items() if at(*p) != c]
+    # Dock tile gradient: light at the top left, dark at the bottom right (within a few levels of wraster's)
+    near = {(w - 59, 5): (158, 158, 174), (w - 59, 25): (150, 153, 168), (w - 6, 58): (87, 91, 103)}
+    bad = [(p, at(*p), c) for p, c in exact.items() if at(*p) != c]
+    bad += [(p, at(*p), c) for p, c in near.items() if max(abs(a - b) for a, b in zip(at(*p), c)) > 12]
     for p, got, want in bad:
         print('pixel %s: got %s, want %s' % (p, got, want))
     if bad and all(got == want[::-1] for _, got, want in bad):
         print('red and blue are swapped')
-    print('%dx%d screen: %d of %d probes match' % (w, h, len(expect) - len(bad), len(expect)))
-    sys.exit(1 if bad else 0)
+    n = len(exact) + len(near)
+
+    # the cursor: black and white pixels next to (812, 534), the root colour only at the centre
+    box = [at(x, y) for x in range(806, 831) for y in range(528, 557)]
+    black, white = box.count((0, 0, 0)), box.count((255, 255, 255))
+    centre = [at(x, y) for x in range(w // 2 - 20, w // 2 + 20) for y in range(h // 2 - 20, h // 2 + 20)]
+    cursor_ok = black >= 20 and white >= 20 and all(c == root for c in centre)
+    print('cursor near (812, 534): %d black and %d white pixels; centre %s' %
+          (black, white, 'clear' if all(c == root for c in centre) else 'not clear'))
+    print('%dx%d screen: %d of %d probes match, cursor %s' %
+          (w, h, n - len(bad), n, 'ok' if cursor_ok else 'MISSING'))
+    sys.exit(1 if bad or not cursor_ok else 0)
 
 
 if __name__ == '__main__':

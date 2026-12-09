@@ -82,18 +82,38 @@ dirty rectangles into the framebuffer and XTEST to inject input.
    - **`setsid`** in Xpi and xpitest: started with `&` by `/etc/rc`, they were in its process group. When rc exited,
      that group got SIGHUP. For the X server that means a reset, which closed the framebuffer and turned the console
      mirror back on.
-   - **Console output ends with rc.** rc is the console's session leader, and when it exits the kernel revokes the
-     tty. No background process's output reaches the serial log after that, not even through a freshly opened
-     `/dev/console` (fbtest's pointer lines are lost the same way). The boot test therefore sends the mouse reports
-     as soon as the log shows `rc: x11 socket`, while rc still runs (`MOUSE_WHEN` in `tools/pi4-qemu-boot.sh`).
-     Later phases that check a client's output must do the same, or read it some other way.
-   - Diagnostics on the console: Xpi logs its first pointer report and, every minute, its poll and report counts and
-     pointer position; xpitest logs a heartbeat. Both are only visible while rc runs. Xpi also has a crash handler
-     (signal, pc, lr, frames resolved with `dladdr`) on stderr.
-   - CI (`userland-boot`, SD boot): `Xpi: framebuffer 1024x768`, `xpitest: XPITEST-PASS`, `tools/check-xpi.py`
-     (10 probes) and `xpitest: pointer at 812 534` (three reports of (100, 50) from the centre, no acceleration).
-2. **Clients and Window Maker.** libX11 stack, Window Maker; CI: screendump shows the Window Maker dock tile at its
-   fixed position, and a pointer move (injected serial mouse packets) moves the X cursor.
+   - **Console output and the end of rc.** rc is the console's session leader; when it exits the kernel revokes
+     the tty, and output a background process writes to the stdout or stderr it inherited from rc is lost
+     (fbtest's pointer lines too). Lines written to a freshly opened `/dev/console` do arrive. In phase 2's boots,
+     Xpi's and xpitest's heartbeats keep coming after rc ends; in one phase 1 diagnostic boot they stopped instead,
+     and that was not explained. The boot test sends the mouse reports while rc still runs and rc waits for them
+     (`MOUSE_WHEN` in `tools/pi4-qemu-boot.sh`, `/tmp/xpitest.moved`); later phases that check a client's output
+     should do the same.
+   - Diagnostics on the console (`/dev/console`): Xpi logs its first pointer report and, every minute, its poll and
+     report counts and pointer position; xpitest logs a heartbeat with the pointer position. Xpi also has a crash
+     handler (signal, pc, lr, frames resolved with `dladdr`) on stderr.
+   - The kernel prints `IOMemoryDescriptor physical with managed page 0x3c100000` and a backtrace when Xpi maps the
+     framebuffer on the 2 GiB layout: those pages are in `vm_pages` since 0052. It is a warning; the mapping works.
+   - The X cursor does not show in phase 1: the server keeps the root cursor hidden (`CursorVisible`) until a
+     client sets a cursor on a window; Window Maker does (phase 2).
+2. **Window Maker: done.** Window Maker 0.96.0 manages Xpi's screen: workspace background (set by `wmsetbg`), the
+   Clip with its workspace name in DejaVu Sans through Xft, the Dock tile with the Window Maker logo (TIFF), the
+   root cursor, which follows the serial mouse. Built by `userland/x11/build-x11.sh` with libXext, libXrender,
+   freetype (no zlib/bzip2/PNG/HarfBuzz/Brotli), expat, fontconfig (fonts from `/usr/X11/share/fonts` only),
+   libXft, libtiff (deflate through our libz) and five DejaVu TTFs. Window Maker has TIFF only (no PNG, JPEG, GIF,
+   WebP, XPM), no MIT-SHM, no Pango; its switch panel's PNG images therefore do not load (a warning). What it took:
+   - **Configure paths**: Window Maker's TIFF and XShape tests ignore `--with-incs-from`, so the X root goes into
+     `CPPFLAGS`/`LDFLAGS`; `util/` needs the build tree's generated `WINGs/WINGsP.h` (out-of-tree build bug).
+   - **`/usr/X11/bin/setsid`** (`userland/src/setsid.c`): Window Maker takes SIGHUP as "exit", so rc starts it in
+     a session of its own, with `HOME=/tmp/wm` and the global `WindowMaker` defaults copied there, which keeps it
+     from running `wmaker.inst`.
+   - xpitest waits for `_NET_SUPPORTING_WM_CHECK` (about 9 s after the X socket on QEMU) and no longer paints the
+     root.
+   - The SD boot with `x11=1` runs 900 s (screendump at 840 s).
+   - CI (`userland-boot`, SD boot): `Xpi: framebuffer 1024x768`, `xpitest: window manager after`,
+     `xpitest: XPITEST-PASS`, `xpitest: pointer at 812 534` (three reports of (100, 50) from the centre, no
+     acceleration) and `tools/check-xpi.py`: background, Dock tile gradient, orange window (13 probes), and the
+     black-and-white cursor at (812, 534) with nothing left at the centre.
 3. **GNUstep.** libffi, gnustep-make/base/gui/back; CI: a test app opens a window with a known title and colour
    at a fixed position; screendump check. Then GWorkspace.
 4. **Docs.** README, `docs/hardware-boot-plan.md` phase 3.
