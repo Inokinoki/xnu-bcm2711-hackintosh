@@ -117,6 +117,8 @@ sed "s|=$G|=$OUT$G|" "$OUT$G/GNUstep.conf" > "$WORK/GNUstep-build.conf"
 export GNUSTEP_CONFIG_FILE="$WORK/GNUstep-build.conf"
 export GNUSTEP_USER_CONFIG_FILE=/nonexistent/.GNUstep.conf
 export GNUSTEP_MAKEFILES="$OUT$G/System/Library/Makefiles"
+# the System domain for building too: absolute install names come from the domain at link time
+export GNUSTEP_INSTALLATION_DOMAIN=SYSTEM
 export PATH="$OUT$G/System/Tools:$PATH"
 gnustep-config --objc-flags
 gnustep-config --base-libs
@@ -131,7 +133,7 @@ at gnustep-base-1.30.0 $CROSS --with-cross-compilation-info="$HERE/x11/gnustep-b
 grep -E "^#define (HAVE_LOAD_METHOD|GS_FAKE_MAIN|HAVE_POLL_F|USE_LIBFFI|HAVE_FFI)" \
 	"$WORK/src/gnustep-base-1.30.0/Headers/GNUstepBase/config.h" || true
 make -C "$WORK/src/gnustep-base-1.30.0" -j"$NCPU"
-make -C "$WORK/src/gnustep-base-1.30.0" install GNUSTEP_INSTALLATION_DOMAIN=SYSTEM >/dev/null
+make -C "$WORK/src/gnustep-base-1.30.0" install >/dev/null
 
 # gnustep-gui: TIFF only (libtiff from build-x11.sh); no JPEG, PNG, GIF, ImageMagick, ICU, aspell, sound,
 # speech, CUPS
@@ -139,7 +141,7 @@ at gnustep-gui-0.31.1 $CROSS --with-tiff-include="$OUT$X/include" --with-tiff-li
 	--disable-jpeg --disable-png --disable-ungif --disable-libgif --disable-imagemagick --disable-icu \
 	--disable-aspell --disable-sound --disable-speech --disable-speech-recognizer --disable-cups
 make -C "$WORK/src/gnustep-gui-0.31.1" -j"$NCPU"
-make -C "$WORK/src/gnustep-gui-0.31.1" install GNUSTEP_INSTALLATION_DOMAIN=SYSTEM >/dev/null
+make -C "$WORK/src/gnustep-gui-0.31.1" install >/dev/null
 
 # gnustep-back: the X11 server with cairo graphics (Xlib surfaces, FreeType/fontconfig fonts); no GLX, no XIM.
 # context.c's one libXmu call (standard colormaps for PseudoColor visuals) is dropped: no libXmu here. configure
@@ -154,7 +156,7 @@ echo "=== gnustep-back-0.31.0"
 at gnustep-back-0.31.0 $CROSS --enable-server=x11 --enable-graphics=cairo --disable-glx --disable-xim \
 	--x-includes="$OUT$X/include" --x-libraries="$OUT$X/lib"
 make -C "$WORK/src/gnustep-back-0.31.0" -j"$NCPU"
-make -C "$WORK/src/gnustep-back-0.31.0" install GNUSTEP_INSTALLATION_DOMAIN=SYSTEM >/dev/null
+make -C "$WORK/src/gnustep-back-0.31.0" install >/dev/null
 
 # gstest (userland/src/gstest.m)
 echo "=== gstest"
