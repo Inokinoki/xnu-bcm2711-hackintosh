@@ -158,14 +158,15 @@ at WindowMaker-0.96.0 --x-includes="$OUT$X/include" --x-libraries="$OUT$X/lib" \
 	--disable-shm --without-libbsd --enable-tiff
 
 # phase 3: cairo for gnustep-back (userland/x11/build-gnustep.sh), image and Xlib/Xrender surfaces with FreeType
-# and fontconfig fonts. No Quartz (CoreGraphics is not in our root), no XCB surface, no PNG or zlib (no PDF/PS/SVG).
+# and fontconfig fonts, PDF and PostScript surfaces (gnustep-back has printing contexts on them; zlib is our libz).
+# No Quartz (CoreGraphics is not in our root), no XCB surface, no PNG (no SVG glyphs or PNG surfaces).
 # cairo-ft-color.patch: cairo declares FT_Color only with SVG glyphs (PNG), but uses it for COLR v1 glyphs too
 if [ ! -f "$WORK/src/cairo-1.18.2/.ftcolor" ]; then
 	(cd "$WORK/src/cairo-1.18.2" && patch -p1 < "$HERE/x11/cairo-ft-color.patch")
 	touch "$WORK/src/cairo-1.18.2/.ftcolor"
 fi
 ms cairo-1.18.2 -Dquartz=disabled -Dxlib=enabled -Dxcb=disabled -Dxlib-xcb=disabled -Dpng=disabled \
-	-Dzlib=disabled -Dfontconfig=enabled -Dfreetype=enabled -Dtee=disabled -Dglib=disabled -Dspectre=disabled \
+	-Dzlib=enabled -Dfontconfig=enabled -Dfreetype=enabled -Dtee=disabled -Dglib=disabled -Dspectre=disabled \
 	-Dsymbol-lookup=disabled -Dtests=disabled -Dgtk2-utils=disabled -Ddwrite=disabled -Dgtk_doc=false
 
 # test client, and setsid (for starting X programs from /etc/rc outside its process group)
