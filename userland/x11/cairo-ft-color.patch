@@ -1,0 +1,17 @@
+--- a/src/cairo-ft-private.h	2026-12-09 23:40:37.101397868 +0100
++++ b/src/cairo-ft-private.h	2026-12-09 23:40:37.111328430 +0100
+@@ -63,9 +63,12 @@
+ _cairo_ft_face_decompose_glyph_outline (FT_Face		     face,
+ 					cairo_path_fixed_t **pathp);
+ 
+-#if HAVE_FT_SVG_DOCUMENT
+-
++/* FT_Color for both: COLR v1 does not need the SVG renderer (PNG) */
++#if HAVE_FT_SVG_DOCUMENT || HAVE_FT_COLR_V1
+ typedef struct FT_Color_ FT_Color;
++#endif
++
++#if HAVE_FT_SVG_DOCUMENT
+ 
+ cairo_private cairo_status_t
+ _cairo_render_svg_glyph (const char           *svg_document,
