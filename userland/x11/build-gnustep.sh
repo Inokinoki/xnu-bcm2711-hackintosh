@@ -98,7 +98,9 @@ export CC="$WORK/bin/objc-cc" CXX="$WORK/bin/objc-c++"
 export CFLAGS="-mcpu=cortex-a72 -O2 -g -fno-constant-cfstrings"
 export CXXFLAGS="$CFLAGS"
 export OBJCFLAGS="-fno-constant-cfstrings"
-export CPPFLAGS="-I$OUT$G/include -I$OUT$X/include -I$OUT$X/include/freetype2"
+# OS_OBJECT_USE_OBJC=0: Foundation.h includes the SDK's dispatch.h when it exists, and under ARC its os/object.h
+# would make dispatch objects Objective-C classes from Apple's objc/NSObject.h, which libobjc2's headers clash with
+export CPPFLAGS="-I$OUT$G/include -I$OUT$X/include -I$OUT$X/include/freetype2 -DOS_OBJECT_USE_OBJC=0"
 export LDFLAGS="-Wl,-headerpad_max_install_names -L$OUT$G/lib -L$OUT$X/lib"
 
 # gnustep-make. Darwin's GNU-runtime link line has -read_only_relocs, which the arm64 linker refuses
