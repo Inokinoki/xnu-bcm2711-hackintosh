@@ -142,10 +142,13 @@ make -C "$WORK/src/gnustep-gui-0.31.1" -j"$NCPU"
 make -C "$WORK/src/gnustep-gui-0.31.1" install GNUSTEP_INSTALLATION_DOMAIN=SYSTEM >/dev/null
 
 # gnustep-back: the X11 server with cairo graphics (Xlib surfaces, FreeType/fontconfig fonts); no GLX, no XIM.
-# context.c's one libXmu call (standard colormaps for PseudoColor visuals) is dropped: no libXmu here
+# context.c's one libXmu call (standard colormaps for PseudoColor visuals) is dropped: no libXmu here. configure
+# insists on libXt for the X11 server, which none of back's sources uses: that test is taken out
 echo "=== gnustep-back-0.31.0"
 [ -f "$WORK/src/gnustep-back-0.31.0/.noxmu" ] || {
 	(cd "$WORK/src/gnustep-back-0.31.0" && patch -p1 < "$HERE/x11/gnustep-back-noxmu.patch")
+	sed -i '' 's/if test "$ac_cv_lib_Xt_main" = no; then/if false; then/' "$WORK/src/gnustep-back-0.31.0/configure"
+	grep -q 'if false; then' "$WORK/src/gnustep-back-0.31.0/configure" || { echo "libXt test not found"; exit 1; }
 	touch "$WORK/src/gnustep-back-0.31.0/.noxmu"
 }
 at gnustep-back-0.31.0 $CROSS --enable-server=x11 --enable-graphics=cairo --disable-glx --disable-xim \
