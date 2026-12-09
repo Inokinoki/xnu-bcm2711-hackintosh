@@ -148,9 +148,11 @@ for f in DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold DejaVuSer
 	cp "$WORK/src/dejavu-fonts-ttf-2.37/ttf/$f.ttf" "$OUT$X/share/fonts/TTF/"
 done
 # Window Maker with TIFF only; no MIT-SHM (the server has none), no Pango, no libbsd. Its header tests (TIFF,
-# XShape) do not use --with-incs-from, so the paths go into CPPFLAGS and LDFLAGS as well
+# XShape) do not use --with-incs-from, so the paths go into CPPFLAGS and LDFLAGS as well. util/ looks for the
+# generated WINGs/WINGsP.h in the source tree only: the build tree's WINGs is added for it
 at WindowMaker-0.96.0 --x-includes="$OUT$X/include" --x-libraries="$OUT$X/lib" \
-	CPPFLAGS="-I$OUT$X/include -I$OUT$X/include/freetype2" LDFLAGS="$LDFLAGS -L$OUT$X/lib" \
+	CPPFLAGS="-I$OUT$X/include -I$OUT$X/include/freetype2 -I$WORK/build/WindowMaker-0.96.0/WINGs" \
+	LDFLAGS="$LDFLAGS -L$OUT$X/lib" \
 	--with-incs-from="-I$OUT$X/include -I$OUT$X/include/freetype2" --with-libs-from="-L$OUT$X/lib" \
 	--disable-png --disable-jpeg --disable-gif --disable-webp --disable-magick --disable-xpm --disable-pango \
 	--disable-shm --without-libbsd --enable-tiff
