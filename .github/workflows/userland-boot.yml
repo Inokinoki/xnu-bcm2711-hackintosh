@@ -140,12 +140,15 @@ jobs:
           echo "SD image: $size bytes of HFS+ in a $p byte card"
           # QEMU raspi4b puts the card on the legacy EMMC controller (0xfe300000, the driver's default); hardware uses EMMC2
           # with the X server in the root, boot-arg x11=1: Xpi and xpitest on the framebuffer, a screendump near the
-          # end, and three serial mouse reports as soon as the X socket is up, while /etc/rc still runs (after rc the
-          # console is revoked and xpitest's pointer line would be lost) (docs/x11-gnustep-plan.md, phase 1)
+          # end, and three serial mouse reports as soon as xpitest's window is up (Window Maker running), while
+          # /etc/rc still runs and waits for them (after rc the console is revoked and xpitest's pointer line would
+          # be lost) (docs/x11-gnustep-plan.md, phases 1 and 2). Window Maker's start makes this boot longer.
+          secs=600
           if [ -f build/root/usr/X11/bin/Xpi ]; then
-            export MOUSE=1 MOUSE_WHEN="rc: x11 socket" EXTRA_BOOTARGS=x11=1 SHOT=$PWD/build/x11-screen.ppm SHOT_AFTER=540
+            export MOUSE=1 MOUSE_WHEN="xpitest: XPITEST-PASS" EXTRA_BOOTARGS=x11=1 SHOT=$PWD/build/x11-screen.ppm SHOT_AFTER=840
+            secs=900
           fi
-          SDIMG=build/sd.img MEM=2G CC=aarch64-elf-gcc OUT=$PWD/build/qemu-sd tools/pi4-qemu-boot.sh "$kernel" 600
+          SDIMG=build/sd.img MEM=2G CC=aarch64-elf-gcc OUT=$PWD/build/qemu-sd tools/pi4-qemu-boot.sh "$kernel" "$secs"
 
       - name: Boot on QEMU raspi4b from a partitioned SD card (sdpart=2)
         id: sdpartboot
@@ -245,11 +248,13 @@ jobs:
           grep -q "semtest: crypto done ALL-OK" build/qemu-sd/uart1.log
           grep -q "semtest: notify_check after post -> 0 changed 1" build/qemu-sd/uart1.log
           grep -q "rc: sort ok" build/qemu-sd/uart1.log
-          # the X server (userland-x11 phase 1), when that root was merged: Xpi on the framebuffer, xpitest's root and
-          # window in the screendump, and the injected pointer motion (3 x (100, 50) from the centre, no acceleration)
+          # the X server and Window Maker (userland-x11 phases 1 and 2), when that root was merged: Xpi on the
+          # framebuffer, Window Maker managing the screen (workspace background, dock, root cursor), xpitest's window,
+          # and the injected pointer motion (3 x (100, 50) from the centre, no acceleration) in X and on the screen
           if [ -f build/root/usr/X11/bin/Xpi ]; then
-            grep -E "Xpi|xpitest|rc: x11|xkbcomp|Fatal|XKB" build/qemu-sd/uart1.log || true
+            grep -aE "Xpi|xpitest|rc: x11|rc: wmaker|wmaker|WINGs|wrlib|xkbcomp|Fatal|XKB|fontconfig" build/qemu-sd/uart1.log | grep -v "triggered unnest" || true
             grep -q "Xpi: framebuffer 1024x768" build/qemu-sd/uart1.log
+            grep -q "xpitest: window manager after" build/qemu-sd/uart1.log
             grep -q "xpitest: XPITEST-PASS" build/qemu-sd/uart1.log
             python3 tools/check-xpi.py build/x11-screen.ppm
             grep -q "xpitest: pointer at 812 534" build/qemu-sd/uart1.log

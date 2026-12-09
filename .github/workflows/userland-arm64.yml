@@ -15,6 +15,9 @@ on:
       - "!userland/src/objctest.m"
       - "!userland/src/cxxtest.cc"
       - "!userland/src/xpitest.c"
+      - "!userland/src/setsid.c"
+      # the root files are added by tools/mkroot.sh in userland-boot
+      - "!userland/rootfs/**"
       - "tools/check-arm64-plain.sh"
       - "tools/macho_undef.py"
       - ".github/workflows/userland-arm64.yml"

@@ -67,8 +67,21 @@ case " $(sysctl -n kern.bootargs) " in
 		i=0
 		while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
 		echo "rc: x11 socket after ${i}s"
+		# Window Maker (phase 2), in a session of its own (it takes rc's SIGHUP as "exit"), with a home whose
+		# user defaults exist, so it does not run wmaker.inst
+		if [ -x /usr/X11/bin/wmaker ]; then
+			mkdir -p /tmp/wm/GNUstep/Defaults
+			cp /usr/X11/etc/WindowMaker/WindowMaker /tmp/wm/GNUstep/Defaults/ 2>/dev/null
+			echo "rc: wmaker"
+			HOME=/tmp/wm DISPLAY=:0 PATH=/usr/X11/bin:$PATH /usr/X11/bin/setsid /usr/X11/bin/wmaker &
+		fi
+		rm -f /tmp/xpitest.moved
 		DISPLAY=:0 /usr/X11/bin/xpitest &
-		sleep 5
+		# the boot test moves the pointer once xpitest is up; wait for that while console output still shows
+		i=0
+		while [ ! -f /tmp/xpitest.moved ] && [ "$i" -lt 400 ]; do sleep 1; i=$((i + 1)); done
+		echo "rc: x11 pointer moved after ${i}s"
+		sleep 2
 	fi ;;
 esac
 echo "rc: done USERLAND-SELFTEST-OK"

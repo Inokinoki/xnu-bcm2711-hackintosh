@@ -1,8 +1,9 @@
 #!/bin/sh
 # The X server for the BCM2711 userland: X libraries, xkbcomp and keymaps, and Xpi (Xvfb patched to draw on the
-# IOKit framebuffer, userland/x11/xorg-server-xpi.patch), plus the xpitest client. Plain arm64 for the Cortex-A72
-# against our libSystem, installed under /usr/X11. Phase 1 of docs/x11-gnustep-plan.md. macOS with Xcode, meson,
-# ninja and pkgconf.
+# IOKit framebuffer, userland/x11/xorg-server-xpi.patch), plus the xpitest client (phase 1 of
+# docs/x11-gnustep-plan.md); Xext, Xrender, freetype, fontconfig, Xft, libtiff, DejaVu fonts and Window Maker
+# (phase 2). Plain arm64 for the Cortex-A72 against our libSystem, installed under /usr/X11. macOS with Xcode,
+# meson, ninja, pkgconf and gperf.
 #
 #   userland/x11/build-x11.sh WORKDIR OUTROOT
 #
@@ -121,9 +122,35 @@ ms xorg-server-21.1.15 \
 	-Dxkb_dir=$X/share/X11/xkb -Dxkb_bin_dir=$X/bin -Dxkb_output_dir=/tmp \
 	-Dxpi_iokit="$WORK/iokit/libiokit-lite.a" -Dxpi_iokit_include="$HERE/src/iokit-lite")
 
-# test client
+# phase 2: client libraries, Xft with fontconfig and freetype, DejaVu fonts, Window Maker
+at libXext-1.3.6 --disable-specs --without-xmlto --without-fop
+at libXrender-0.9.12
+# no compressed fonts, no colour bitmaps, no hinting help from HarfBuzz: none of their libraries is in our root
+ms freetype-2.13.3 -Dzlib=none -Dbzip2=disabled -Dpng=disabled -Dharfbuzz=disabled -Dbrotli=disabled \
+	-Dtests=disabled
+at expat-2.6.4 --without-xmlwf --without-examples --without-tests --without-docbook
+# fonts from /usr/X11/share/fonts only (not the macOS font folders, which this root does not have)
+ms fontconfig-2.15.0 -Ddoc=disabled -Dnls=disabled -Dtests=disabled -Dtools=enabled -Dcache-build=disabled \
+	-Ddefault-fonts-dirs=$X/share/fonts -Dadditional-fonts-dirs=no
+at libXft-2.3.8
+# TIFF: Window Maker's own icons are TIFF (and gnustep-gui needs libtiff in phase 3); deflate through our libz
+at tiff-4.7.0 --disable-tools --disable-tests --disable-contrib --disable-docs --disable-cxx --disable-jpeg \
+	--disable-old-jpeg --disable-jbig --disable-lerc --disable-lzma --disable-zstd --disable-webp --disable-libdeflate
+echo "=== dejavu-fonts-ttf-2.37"
+mkdir -p "$OUT$X/share/fonts/TTF"
+for f in DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold DejaVuSerif; do
+	cp "$WORK/src/dejavu-fonts-ttf-2.37/ttf/$f.ttf" "$OUT$X/share/fonts/TTF/"
+done
+# Window Maker with TIFF only; no MIT-SHM (the server has none), no Pango, no libbsd
+at WindowMaker-0.96.0 --x-includes="$OUT$X/include" --x-libraries="$OUT$X/lib" \
+	--with-incs-from="-I$OUT$X/include -I$OUT$X/include/freetype2" --with-libs-from="-L$OUT$X/lib" \
+	--disable-png --disable-jpeg --disable-gif --disable-webp --disable-magick --disable-xpm --disable-pango \
+	--disable-shm --without-libbsd --enable-tiff
+
+# test client, and setsid (for starting X programs from /etc/rc outside its process group)
 clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \
 	-o "$OUT$X/bin/xpitest"
+clang -target arm64-apple-macos13.0 $CFLAGS "$HERE/src/setsid.c" -o "$OUT$X/bin/setsid"
 
 # meson gives its libraries @rpath install names: point them, and references to them, at /usr/X11/lib
 for f in $(find "$OUT$X/lib" "$OUT$X/bin" -type f); do
@@ -146,4 +173,4 @@ done
 
 du -sh "$OUT$X" "$OUT$X"/*
 ls -l "$OUT$X/bin"
-otool -L "$OUT$X/bin/Xpi" "$OUT$X/bin/xpitest" "$OUT$X/bin/xkbcomp"
+otool -L "$OUT$X/bin/Xpi" "$OUT$X/bin/xpitest" "$OUT$X/bin/xkbcomp" "$OUT$X/bin/wmaker" "$OUT$X/bin/wmsetbg"
