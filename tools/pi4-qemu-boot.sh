@@ -113,13 +113,15 @@ PY
 fi
 # HANG_SECS (default 240, 0 = off): when the console log has not grown for that long, dump every vCPU's PC and
 # frame-pointer backtrace through the monitor (tools/qemu-cpu-dump.py) into OUT/hang-N.txt and stdout; again after
-# each further stall. HANG_WORDS: kernel symbols whose 64-bit values go into the dump too.
+# each further stall. HANG_WORDS: kernel symbols whose 64-bit values go into the dump too. The watch ends when the
+# log matches HANG_UNTIL (default USERLAND-SELFTEST-OK: after /etc/rc a booted system sits quietly at its prompt).
 rm -f "$OUT"/hang-*.txt
 if [ "${HANG_SECS:-240}" -gt 0 ]; then
     (
         n=0; last=-1; quiet=0
         while sleep 5; do
             [ -S "$OUT/mon.sock" ] || continue
+            ! grep -aq -- "${HANG_UNTIL:-USERLAND-SELFTEST-OK}" "$OUT/uart1.log" 2>/dev/null || break
             size=$(wc -c < "$OUT/uart1.log" 2>/dev/null || echo 0)
             if [ "$size" != "$last" ]; then last=$size; quiet=0; continue; fi
             quiet=$((quiet + 5))
