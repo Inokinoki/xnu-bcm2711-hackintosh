@@ -22,10 +22,5 @@ libXft-2.3.8              https://www.x.org/releases/individual/lib/libXft-2.3.8
 tiff-4.7.0                https://download.osgeo.org/libtiff/tiff-4.7.0.tar.xz                                    273a0a73b1f0bed640afee4a5df0337357ced5b53d3d5d1c405b936501f71017
 dejavu-fonts-ttf-2.37     https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7
 WindowMaker-0.96.0        https://github.com/window-maker/wmaker/releases/download/wmaker-0.96.0/WindowMaker-0.96.0.tar.gz 4fe130ba23cf4aa21c156ec8f01f748df537d0604ec06c6bbcec896df1926f6d
-# phase 3: cairo (gnustep-back), libffi and GNUstep (userland/x11/build-gnustep.sh)
+# phase 3: cairo (gnustep-back; libffi and GNUstep are in gnustep-sources.txt)
 cairo-1.18.2              https://cairographics.org/releases/cairo-1.18.2.tar.xz                                  a62b9bb42425e844cc3d6ddde043ff39dbabedd1542eba57a2eb79f85889d45a
-libffi-3.4.6              https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz           b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e
-gnustep-make-2.9.2        https://github.com/gnustep/tools-make/releases/download/make-2_9_2/gnustep-make-2.9.2.tar.gz f540df9f0e1daeb3d23b08e14b204b2a46f1d0a4005cb171c95323413806e4e1
-gnustep-base-1.30.0       https://github.com/gnustep/libs-base/releases/download/base-1_30_0/gnustep-base-1.30.0.tar.gz 00b5bc4179045b581f9f9dc3751b800c07a5d204682e3e0eddd8b5e5dee51faa
-gnustep-gui-0.31.1        https://github.com/gnustep/libs-gui/releases/download/gui-0_31_1/gnustep-gui-0.31.1.tar.gz b5bf50bf86a391e541d3d37fe600175e95e5a004180d43b55aee9ca1d575e8f9
-gnustep-back-0.31.0       https://github.com/gnustep/libs-back/releases/download/back-0_31_0/gnustep-back-0.31.0.tar.gz 04ca1a2d0b46f79b4dfd47c17d7e06f41d079cc5e1dbb45c239f7c3dec95d2ee

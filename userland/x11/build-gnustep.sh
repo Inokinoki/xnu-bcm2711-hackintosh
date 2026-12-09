@@ -35,9 +35,9 @@ CROSS="--host=$HOSTTRIPLE --build=$BUILDTRIPLE"
 export LC_ALL=C
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
-# fetch and unpack libffi and GNUstep (userland/x11/sources.txt; the X root may come from a cache without them)
+# fetch and unpack libffi and GNUstep (userland/x11/gnustep-sources.txt)
 mkdir -p "$WORK/src" "$WORK/tarballs"
-grep -E '^(libffi|gnustep)-' "$HERE/x11/sources.txt" | while read -r name url sum; do
+grep -v '^#' "$HERE/x11/gnustep-sources.txt" | while read -r name url sum; do
 	t="$WORK/tarballs/${url##*/}"
 	[ -f "$t" ] || curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$t" "$url" || { echo "download failed: $url"; exit 1; }
 	echo "$sum  $t" | shasum -a 256 -c - >/dev/null || { echo "sha256 mismatch: $t"; exit 1; }
@@ -80,12 +80,12 @@ at() {
 }
 
 # libffi (gnustep-base's NSInvocation and forwarding), plain C
-echo "=== libffi-3.4.6"
-(cd "$WORK/src/libffi-3.4.6" && CC=clang CFLAGS="-mcpu=cortex-a72 -O2 -g" \
+echo "=== libffi-3.4.8"
+(cd "$WORK/src/libffi-3.4.8" && CC=clang CFLAGS="-mcpu=cortex-a72 -O2 -g" \
 	LDFLAGS="-Wl,-headerpad_max_install_names" ./configure --prefix=$G --disable-static --enable-shared \
-	--disable-docs --disable-multi-os-directory >configure.out 2>&1) || { tail -40 "$WORK/src/libffi-3.4.6/configure.out"; exit 1; }
-make -C "$WORK/src/libffi-3.4.6" -j"$NCPU"
-make -C "$WORK/src/libffi-3.4.6" install DESTDIR="$OUT" >/dev/null
+	--disable-docs --disable-multi-os-directory >configure.out 2>&1) || { tail -40 "$WORK/src/libffi-3.4.8/configure.out"; exit 1; }
+make -C "$WORK/src/libffi-3.4.8" -j"$NCPU"
+make -C "$WORK/src/libffi-3.4.8" install DESTDIR="$OUT" >/dev/null
 find "$OUT$G" -name '*.la' -delete
 
 # build-time install names: OUTROOT paths for everything GNUstep links
