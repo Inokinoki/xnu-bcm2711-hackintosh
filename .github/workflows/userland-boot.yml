@@ -11,6 +11,9 @@ on:
         description: "debug: static PID 1 that runs smoke and the real init as children with DYLD_PRINT_* set"
         type: boolean
         default: false
+      smp_stress:
+        description: "debug: only boot the latest kernel N times to SMP bring-up (cpus=4) on the macOS runner, dumping vCPU state on a hang; 0 = the normal boots"
+        default: "0"
   workflow_run:
     workflows: [userland-arm64, userland-x11]
     types: [completed]
@@ -33,8 +36,59 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  smp-stress:
+    # QEMU on the arm64 macOS runner keeps the guest's weak memory ordering (an x86 host hides most ordering races),
+    # and a 3-core runner deschedules vCPUs: the place an intermittent SMP bring-up hang shows up.
+    if: github.event_name == 'workflow_dispatch' && inputs.smp_stress != '0'
+    runs-on: macos-15
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: brew install qemu aarch64-elf-gcc coreutils
+      - name: Kernel (latest successful run)
+        run: |
+          id=$(gh run list --workflow xnu-8796.141.3-bcm2711.yml --status success --limit 1 --json databaseId,headBranch,headSha --jq '.[0] | "\(.databaseId) \(.headBranch) \(.headSha)"')
+          echo "kernel from run $id"
+          gh run download "${id%% *}" -n xnu-8796.141.3-bcm2711-kernel -D build/kernel
+      - name: Boot to SMP bring-up ${{ inputs.smp_stress }} times
+        run: |
+          export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          kernel=build/kernel/kernel.development.bcm2837
+          truncate -s 64M build/sd.img
+          ok=0; hung=0
+          for i in $(seq 1 "${{ inputs.smp_stress }}"); do
+            out=$PWD/build/stress/$i
+            # no root on the card: the boot waits for one after the CPUs are up; 150 s covers bring-up on the runner
+            SDIMG=build/sd.img HANG_SECS=60 STOP_WHEN="CPUs running, initialization complete" CC=aarch64-elf-gcc OUT=$out tools/pi4-qemu-boot.sh "$kernel" 150 > "$out.txt" 2>&1 || true
+            if grep -aq "BCM2837 CPU: 4 of 4 CPUs running" "$out/uart1.log"; then
+              ok=$((ok + 1)); echo "boot $i: 4 of 4 CPUs"
+            else
+              hung=$((hung + 1)); echo "::warning::boot $i: no complete SMP bring-up"
+              grep -a "BCM2837 CPU\|panic" "$out/uart1.log" | tail -5 || true
+              tail -c 600 "$out/uart1.log"; echo
+              cat "$out.txt"
+            fi
+          done
+          echo "SMP bring-up: $ok complete, $hung not"
+          [ "$hung" -eq 0 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smp-stress-logs
+          path: |
+            build/stress/*.txt
+            build/stress/*/uart1.log
+            build/stress/*/hang-*.txt
+          if-no-files-found: warn
+          retention-days: 14
+
   boot:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.smp_stress == '0')
     runs-on: macos-15
     timeout-minutes: 60
     permissions:

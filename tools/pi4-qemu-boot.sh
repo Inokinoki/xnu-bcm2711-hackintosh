@@ -111,16 +111,54 @@ time.sleep(2)
 PY
     ) &
 fi
+# HANG_SECS (default 240, 0 = off): when the console log has not grown for that long, dump every vCPU's PC and
+# frame-pointer backtrace through the monitor (tools/qemu-cpu-dump.py) into OUT/hang-N.txt and stdout; again after
+# each further stall. HANG_WORDS: kernel symbols whose 64-bit values go into the dump too.
+rm -f "$OUT"/hang-*.txt
+if [ "${HANG_SECS:-240}" -gt 0 ]; then
+    (
+        n=0; last=-1; quiet=0
+        while sleep 5; do
+            [ -S "$OUT/mon.sock" ] || continue
+            size=$(wc -c < "$OUT/uart1.log" 2>/dev/null || echo 0)
+            if [ "$size" != "$last" ]; then last=$size; quiet=0; continue; fi
+            quiet=$((quiet + 5))
+            [ "$quiet" -eq "${HANG_SECS:-240}" ] || continue
+            n=$((n + 1))
+            python3 "$HERE/tools/qemu-cpu-dump.py" "$OUT/mon.sock" "$KERNEL" ${HANG_WORDS:-} > "$OUT/hang-$n.txt" 2>&1 || true
+            echo "----- console silent for ${quiet}s at $size bytes: vCPU state ($OUT/hang-$n.txt)"
+            cat "$OUT/hang-$n.txt"
+        done
+    ) &
+    WATCH=$!
+fi
+# STOP_WHEN=pattern: quit QEMU (through the monitor) as soon as the console log has a line matching it.
+if [ -n "${STOP_WHEN:-}" ]; then
+    (
+        until grep -aq -- "$STOP_WHEN" "$OUT/uart1.log" 2>/dev/null; do sleep 1; done
+        python3 - "$OUT/mon.sock" <<'PY' || true
+import socket, sys, time
+c = socket.socket(socket.AF_UNIX)
+c.connect(sys.argv[1])
+time.sleep(0.5)
+c.sendall(b'quit\n')
+time.sleep(1)
+PY
+    ) &
+    STOPPER=$!
+fi
 SERIAL0=null
 [ -z "${MOUSE:-}" ] || SERIAL0="unix:$OUT/mouse.sock,server,nowait"
 set +e
 timeout "$SECS" "$QEMU" -M raspi4b -cpu cortex-a72 -m "${QEMU_M:-$MEM}" -kernel "$OUT/loader.elf" \
     -device loader,file="$OUT/payload.bin",addr=$PAYLOAD_PA,force-raw=on \
     ${SDIMG:+-drive file="$SDIMG",if=sd,format=raw} \
-    ${SHOT:+-monitor unix:"$OUT/mon.sock",server,nowait} \
+    -monitor unix:"$OUT/mon.sock",server,nowait \
     -display none -serial "$SERIAL0" -serial file:"$OUT/uart1.log" \
     -D "$OUT/qemu.log" -d ${QEMU_D:-guest_errors} -no-reboot
 rc=$?
+[ -z "${WATCH:-}" ] || kill "$WATCH" 2>/dev/null
+[ -z "${STOPPER:-}" ] || kill "$STOPPER" 2>/dev/null
 set -e
 echo "qemu exit=$rc (124 = still running at the timeout)"
 echo "uart1 log: $OUT/uart1.log"
