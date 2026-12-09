@@ -60,6 +60,7 @@ jobs:
           export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
           kernel=build/kernel/kernel.development.bcm2837
           truncate -s 64M build/sd.img
+          mkdir -p build/stress
           ok=0; hung=0
           for i in $(seq 1 "${{ inputs.smp_stress }}"); do
             out=$PWD/build/stress/$i
@@ -70,8 +71,8 @@ jobs:
             else
               hung=$((hung + 1)); echo "::warning::boot $i: no complete SMP bring-up"
               grep -a "BCM2837 CPU\|panic" "$out/uart1.log" | tail -5 || true
-              tail -c 600 "$out/uart1.log"; echo
-              cat "$out.txt"
+              tail -c 600 "$out/uart1.log" || true; echo
+              cat "$out.txt" || true
             fi
           done
           echo "SMP bring-up: $ok complete, $hung not"
