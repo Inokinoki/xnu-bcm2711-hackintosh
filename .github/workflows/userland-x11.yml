@@ -54,12 +54,41 @@ jobs:
           xcodebuild -version
           cmake --version | head -1
 
+      # libobjc2 and the X root (phases 0-2 and cairo) change rarely: cached by their inputs, so a GNUstep change
+      # rebuilds GNUstep only. The cache holds the root and the pkg-config copies build-gnustep.sh uses.
+      - name: X root cache
+        id: xcache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/x11-cache
+          key: x11-root-${{ hashFiles('userland/x11/build-libobjc2.sh', 'userland/x11/build-x11.sh', 'userland/x11/sources.txt', 'userland/x11/objc-cc', 'userland/x11/libobjc2-darwin.patch', 'userland/x11/xorg-server-xpi.patch', 'userland/x11/cairo-ft-color.patch', 'userland/src/objctest.m', 'userland/src/cxxtest.cc', 'userland/src/xpitest.c', 'userland/src/setsid.c', 'userland/src/iokit-lite/**') }}
+
+      - name: Cached X root
+        if: steps.xcache.outputs.cache-hit == 'true'
+        run: |
+          mkdir -p build/x11/root build/x11/xwork
+          rsync -a build/x11-cache/root/ build/x11/root/
+          rsync -a build/x11-cache/pc/ build/x11/xwork/pc/
+
       - name: libobjc2 and objctest
+        if: steps.xcache.outputs.cache-hit != 'true'
         # LIBOBJC2_DEBUG_EH=1 in env: libobjc2's exception trace on the console
         run: userland/x11/build-libobjc2.sh build/x11/work build/x11/root
 
       - name: X server (Xpi), X libraries, keymaps and xpitest
-        run: userland/x11/build-x11.sh build/x11/xwork build/x11/root
+        if: steps.xcache.outputs.cache-hit != 'true'
+        run: |
+          userland/x11/build-x11.sh build/x11/xwork build/x11/root
+          mkdir -p build/x11-cache
+          rsync -a build/x11/root/ build/x11-cache/root/
+          rsync -a build/x11/xwork/pc/ build/x11-cache/pc/
+
+      - name: Save the X root cache
+        if: steps.xcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/x11-cache
+          key: ${{ steps.xcache.outputs.cache-primary-key }}
 
       - name: GNUstep (libffi, make, base, gui, back) and gstest
         run: userland/x11/build-gnustep.sh build/x11/xwork build/x11/root

@@ -6,7 +6,7 @@
 #
 #   userland/x11/build-gnustep.sh WORKDIR OUTROOT
 #
-# WORKDIR is build-x11.sh's (its unpacked sources and pkg-config copies), OUTROOT the same root.
+# WORKDIR is build-x11.sh's (its pkg-config copies in WORKDIR/pc), OUTROOT the same root.
 #
 # How it builds for a root the runner does not have:
 # - Every configure runs in cross mode (--host differs from --build): its test programs would load our libraries
@@ -34,6 +34,15 @@ CROSS="--host=$HOSTTRIPLE --build=$BUILDTRIPLE"
 
 export LC_ALL=C
 export MACOSX_DEPLOYMENT_TARGET=13.0
+
+# fetch and unpack libffi and GNUstep (userland/x11/sources.txt; the X root may come from a cache without them)
+mkdir -p "$WORK/src" "$WORK/tarballs"
+grep -E '^(libffi|gnustep)-' "$HERE/x11/sources.txt" | while read -r name url sum; do
+	t="$WORK/tarballs/${url##*/}"
+	[ -f "$t" ] || curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$t" "$url" || { echo "download failed: $url"; exit 1; }
+	echo "$sum  $t" | shasum -a 256 -c - >/dev/null || { echo "sha256 mismatch: $t"; exit 1; }
+	[ -d "$WORK/src/$name" ] || tar -xf "$t" -C "$WORK/src"
+done
 export PKG_CONFIG_LIBDIR="$WORK/pc"
 unset PKG_CONFIG_PATH
 
