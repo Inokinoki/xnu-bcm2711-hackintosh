@@ -56,7 +56,12 @@ at() {
 	echo "=== $name"
 	mkdir -p "$WORK/build/$name"
 	(cd "$WORK/build/$name" && "$WORK/src/$name/configure" --prefix=$X --disable-static --enable-shared \
-		--disable-silent-rules "$@" >configure.out 2>&1) || { tail -60 "$WORK/build/$name/config.log"; exit 1; }
+		--disable-silent-rules "$@" >configure.out 2>&1) || {
+		tail -30 "$WORK/build/$name/configure.out"
+		echo "--- config.log, the last failed tests:"
+		grep -n -B12 "^configure:[0-9]*: result: no\|error:" "$WORK/build/$name/config.log" | tail -80
+		exit 1
+	}
 	make -C "$WORK/build/$name" -j"$(sysctl -n hw.ncpu)"
 	make -C "$WORK/build/$name" install DESTDIR="$OUT" >/dev/null
 	sync_pc
