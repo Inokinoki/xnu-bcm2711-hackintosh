@@ -2,10 +2,12 @@
 # clang for GNUstep-runtime Objective-C on Mach-O.
 #
 # clang's GNU runtime code generation (CGObjCGNU, also for the gnustep-1.x ABI) puts selector name strings and
-# exception type names in COMDATs, which the Mach-O backend refuses ("MachO doesn't support COMDATs"). For a
-# compile (-c) of an Objective-C(++) source this wrapper emits LLVM IR instead, drops the COMDATs (the symbols stay
-# linkonce_odr, which Mach-O represents as weak definitions, so duplicates still merge at link time) and compiles
-# the IR to the requested object. Everything else goes to clang unchanged.
+# exception type names in COMDATs, which the Mach-O backend refuses ("MachO doesn't support COMDATs"). For each
+# Objective-C(++) source this wrapper emits LLVM IR instead, drops the COMDATs (the symbols stay linkonce_odr,
+# which Mach-O represents as weak definitions, so duplicates still merge at link time) and compiles the IR to the
+# object. That covers a compile (-c, with or without -o, one or more sources) and a compile-and-link in one
+# command (configure tests): the sources become objects in a temporary folder, then clang links them. Everything
+# else (no Objective-C, -E, -S, -fsyntax-only, -M/-MM, linking objects) goes to clang unchanged.
 #
 #   objc-cc [clang arguments]          (OBJC_CC_CLANG: the clang to run, default clang; a name ending in ++
 #                                       selects clang++)
@@ -16,37 +18,93 @@ case "$0" in
 esac
 
 args=("$@")
-compile=0 objc=0 out=
+compile=0 objc=0 passthru=0 out= depfile=0 mf=0
+srcs=() rest=()
 for ((i = 0; i < ${#args[@]}; i++)); do
 	a=${args[i]}
 	case "$a" in
-	-c) compile=1 ;;
-	-o) out=${args[i + 1]:-} ;;
-	-x) case "${args[i + 1]:-}" in objective-c | objective-c++) objc=1 ;; esac ;;
-	*.m | *.mm) objc=1 ;;
+	-c) compile=1; rest+=("$a") ;;
+	-E | -S | -fsyntax-only | -M | -MM | -emit-llvm) passthru=1; rest+=("$a") ;;
+	-MD | -MMD) depfile=1; rest+=("$a") ;;
+	-MF) mf=1; rest+=("$a" "${args[i + 1]:-}"); i=$((i + 1)) ;;
+	-o) out=${args[i + 1]:-}; i=$((i + 1)) ;;
+	-x)
+		case "${args[i + 1]:-}" in objective-c | objective-c++) objc=1 ;; esac
+		rest+=("$a" "${args[i + 1]:-}"); i=$((i + 1)) ;;
+	# options whose value is the next argument
+	-arch | -target | -isysroot | -I | -L | -F | -D | -U | -include | -imacros | -isystem | -iquote | -idirafter | \
+	-MT | -MQ | -framework | -Xlinker | -Xclang | -install_name | -compatibility_version | -current_version | \
+	-e | -u | -rpath | -undefined | -read_only_relocs | -dylib_file | -exported_symbols_list | -bundle_loader | \
+	-sectcreate | -segaddr | -seg1addr | -weak_framework | -weak_library | -force_load)
+		rest+=("$a" "${args[i + 1]:-}"); i=$((i + 1)) ;;
+	-*) rest+=("$a") ;;
+	*.m | *.mm) objc=1; srcs+=("$a") ;;
+	*.c | *.cc | *.cpp | *.cxx | *.C) srcs+=("$a") ;;
+	*) rest+=("$a") ;;
 	esac
 done
-if [ "$compile" = 0 ] || [ "$objc" = 0 ] || [ -z "$out" ]; then
+if [ "$objc" = 0 ] || [ "$passthru" = 1 ] || [ ${#srcs[@]} = 0 ]; then
 	exec "$CLANG" "$@"
 fi
 
-ll=$out.objc-cc.ll
-first=() cg=()
-for ((i = 0; i < ${#args[@]}; i++)); do
-	a=${args[i]}
-	case "$a" in
-	-c) first+=(-S -emit-llvm) ;;
-	-o) first+=(-o "$ll"); i=$((i + 1)) ;;
-	-arch | -target | -isysroot) first+=("$a" "${args[i + 1]}"); cg+=("$a" "${args[i + 1]}"); i=$((i + 1)) ;;
-	-mcpu=* | -march=* | -mtune=* | -O* | -g* | -m*version-min=* | -fPIC | -fpic | --target=*) first+=("$a"); cg+=("$a") ;;
-	*) first+=("$a") ;;
+# compile one source to an object through IR without COMDATs: OBJECT SOURCE (flags from rest)
+objc_compile() {
+	local obj=$1 src=$2 ll=$1.objc-cc.ll a j
+	local first=() cg=()
+	for ((j = 0; j < ${#rest[@]}; j++)); do
+		a=${rest[j]}
+		case "$a" in
+		-c) first+=(-S -emit-llvm) ;;
+		-arch | -target | -isysroot) first+=("$a" "${rest[j + 1]}"); cg+=("$a" "${rest[j + 1]}"); j=$((j + 1)) ;;
+		-mcpu=* | -march=* | -mtune=* | -O* | -g* | -m*version-min=* | -fPIC | -fpic | --target=*) first+=("$a"); cg+=("$a") ;;
+		*) first+=("$a") ;;
+		esac
+	done
+	[ "$compile" = 1 ] || first=(-S -emit-llvm ${first[@]+"${first[@]}"})
+	# -MD/-MMD without -MF: the dependency file and target of the object, not of the IR file
+	if [ "$depfile" = 1 ] && [ "$mf" = 0 ]; then
+		first+=(-MF "${obj%.*}.d" -MT "$obj")
+	fi
+	"$CLANG" ${first[@]+"${first[@]}"} "$src" -o "$ll"
+	# drop COMDAT declarations ($name = comdat any) and the ", comdat" / ", comdat($name)" on globals
+	sed -E -e '/^\$("[^"]*"|[^ ]+) = comdat (any|largest|noduplicates|exactmatch|samesize)$/d' \
+		-e 's/, comdat(\(\$("[^"]*"|[^),]+)\))?//g' "$ll" > "$ll.tmp"
+	mv "$ll.tmp" "$ll"
+	"$CLANG" ${cg[@]+"${cg[@]}"} -Wno-override-module -c "$ll" -o "$obj"
+	rm -f "$ll"
+}
+
+if [ "$compile" = 1 ]; then
+	if [ ${#srcs[@]} = 1 ] && [ -n "$out" ]; then
+		objc_compile "$out" "${srcs[0]}"
+	else
+		for s in "${srcs[@]}"; do
+			b=${s##*/}
+			objc_compile "${b%.*}.o" "$s"
+		done
+	fi
+	exit 0
+fi
+
+# compile and link: objects in a temporary folder, then link them with the rest (minus -x, which would make
+# clang read the objects as source)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/objc-cc.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+objs=()
+n=0
+for s in "${srcs[@]}"; do
+	n=$((n + 1))
+	b=${s##*/}
+	objc_compile "$tmp/$n-${b%.*}.o" "$s"
+	objs+=("$tmp/$n-${b%.*}.o")
+done
+link=()
+for ((i = 0; i < ${#rest[@]}; i++)); do
+	case "${rest[i]}" in
+	-x) i=$((i + 1)) ;;
+	-MD | -MMD) ;;
+	-MF | -MT | -MQ) i=$((i + 1)) ;;
+	*) link+=("${rest[i]}") ;;
 	esac
 done
-
-"$CLANG" "${first[@]}"
-# drop COMDAT declarations ($name = comdat any) and the ", comdat" / ", comdat($name)" on globals
-sed -E -e '/^\$("[^"]*"|[^ ]+) = comdat (any|largest|noduplicates|exactmatch|samesize)$/d' \
-	-e 's/, comdat(\(\$("[^"]*"|[^),]+)\))?//g' "$ll" > "$ll.tmp"
-mv "$ll.tmp" "$ll"
-"$CLANG" "${cg[@]}" -Wno-override-module -c "$ll" -o "$out"
-rm -f "$ll"
+"$CLANG" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} ${out:+-o "$out"}

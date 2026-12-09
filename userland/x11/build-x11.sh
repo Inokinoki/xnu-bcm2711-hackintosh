@@ -2,7 +2,7 @@
 # The X server for the BCM2711 userland: X libraries, xkbcomp and keymaps, and Xpi (Xvfb patched to draw on the
 # IOKit framebuffer, userland/x11/xorg-server-xpi.patch), plus the xpitest client (phase 1 of
 # docs/x11-gnustep-plan.md); Xext, Xrender, freetype, fontconfig, Xft, libtiff, DejaVu fonts and Window Maker
-# (phase 2). Plain arm64 for the Cortex-A72 against our libSystem, installed under /usr/X11. macOS with Xcode,
+# (phase 2); cairo (phase 3, for GNUstep). Plain arm64 for the Cortex-A72 against our libSystem, installed under /usr/X11. macOS with Xcode,
 # meson, ninja, pkgconf and gperf.
 #
 #   userland/x11/build-x11.sh WORKDIR OUTROOT
@@ -156,6 +156,12 @@ at WindowMaker-0.96.0 --x-includes="$OUT$X/include" --x-libraries="$OUT$X/lib" \
 	--with-incs-from="-I$OUT$X/include -I$OUT$X/include/freetype2" --with-libs-from="-L$OUT$X/lib" \
 	--disable-png --disable-jpeg --disable-gif --disable-webp --disable-magick --disable-xpm --disable-pango \
 	--disable-shm --without-libbsd --enable-tiff
+
+# phase 3: cairo for gnustep-back (userland/x11/build-gnustep.sh), image and Xlib/Xrender surfaces with FreeType
+# and fontconfig fonts. No Quartz (CoreGraphics is not in our root), no XCB surface, no PNG or zlib (no PDF/PS/SVG)
+ms cairo-1.18.2 -Dquartz=disabled -Dxlib=enabled -Dxcb=disabled -Dxlib-xcb=disabled -Dpng=disabled \
+	-Dzlib=disabled -Dfontconfig=enabled -Dfreetype=enabled -Dtee=disabled -Dglib=disabled -Dspectre=disabled \
+	-Dsymbol-lookup=disabled -Dtests=disabled -Dgtk2-utils=disabled -Ddwrite=disabled -Dgtk_doc=false
 
 # test client, and setsid (for starting X programs from /etc/rc outside its process group)
 clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \

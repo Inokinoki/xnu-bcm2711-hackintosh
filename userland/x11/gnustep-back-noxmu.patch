@@ -1,0 +1,15 @@
+--- a/Source/x11/context.c	2026-12-09 23:27:50.452576929 +0100
++++ b/Source/x11/context.c	2026-12-09 23:27:50.462576496 +0100
+@@ -160,10 +160,8 @@
+ static Bool
+ setupStandardColormap(RContext *ctx, Atom property)
+ {
+-    if (!XmuLookupStandardColormap(ctx->dpy, ctx->screen_number,
+-				   ctx->visual->visualid,
+-				   ctx->depth, property,
+-				   True, True)) {
++    /* No libXmu in this root: standard colormaps (PseudoColor visuals only) are not created */
++    if (1) {
+ 	RErrorCode = RERR_STDCMAPFAIL;
+ 	
+ 	return False;
