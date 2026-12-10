@@ -168,10 +168,13 @@ make -C "$WORK/src/gnustep-back-0.31.0" install >/dev/null
 # gstest (userland/src/gstest.m)
 echo "=== gstest"
 mkdir -p "$OUT$G/bin"
+set -x
 # shellcheck disable=SC2046
 "$CC" $CFLAGS $(gnustep-config --objc-flags) -c "$HERE/src/gstest.m" -o "$WORK/gstest.o"
 # shellcheck disable=SC2046
 "$CC" "$WORK/gstest.o" $LDFLAGS $(gnustep-config --gui-libs) -o "$OUT$G/bin/gstest"
+set +x
+echo "=== install names"
 
 # final install names: no OUTROOT prefix anywhere
 rename_dylibs "s|^$OUT/|/|" "$OUT$G" "$OUT$X"
