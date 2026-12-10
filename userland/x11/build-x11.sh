@@ -171,6 +171,8 @@ fi
 ms cairo-1.18.2 -Dquartz=disabled -Dxlib=enabled -Dxcb=disabled -Dxlib-xcb=disabled -Dpng=disabled \
 	-Dzlib=enabled -Dfontconfig=enabled -Dfreetype=enabled -Dtee=disabled -Dglib=disabled -Dspectre=disabled \
 	-Dsymbol-lookup=disabled -Dtests=disabled -Dgtk2-utils=disabled -Ddwrite=disabled -Dgtk_doc=false)
+# cairo-trace (an LD_PRELOAD-style tracer: lib/cairo/libcairo-trace.dylib and its launcher) is not wanted here
+rm -rf "$OUT$X/lib/cairo" "$OUT$X/bin/cairo-trace"
 
 # test client, and setsid (for starting X programs from /etc/rc outside its process group)
 clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \
