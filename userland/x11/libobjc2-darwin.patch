@@ -57,7 +57,7 @@ index 49eee9d..27426a7 100644
  	//metaClass->class_pointer = superclass->class_pointer;
  	//metaClass->super_class = superclass->class_pointer;
 diff --git a/arc.mm b/arc.mm
-index fbba14c..2034a51 100644
+index fbba14c..08f6f7f 100644
 --- a/arc.mm
 +++ b/arc.mm
 @@ -433,6 +433,18 @@ static inline id autorelease(id obj)
@@ -79,6 +79,16 @@ index fbba14c..2034a51 100644
  		struct arc_tls *tls = getARCThreadData();
  		if (NULL != tls)
  		{
+@@ -454,7 +466,8 @@ static inline id autorelease(id obj)
+ 		initAutorelease();
+ 		if (0 != AutoreleaseAdd)
+ 		{
+-			AutoreleaseAdd(AutoreleasePool, SELECTOR(addObject:), obj);
++			// cast: IMP is variadic in C++, and on Darwin arm64 variadic arguments go on the stack
++			reinterpret_cast<id(*)(id, SEL, id)>(AutoreleaseAdd)(AutoreleasePool, SELECTOR(addObject:), obj);
+ 		}
+ 		return obj;
+ 	}
 diff --git a/eh_personality.c b/eh_personality.c
 index d638d97..c4f82b2 100644
 --- a/eh_personality.c
@@ -92,6 +102,29 @@ index d638d97..c4f82b2 100644
  	DEBUG_LOG("Exception caught by C++: %d\n", td->cxxCaughtException);
  	// If C++ caught the exception, then we may need to make C++ rethrow it if
  	// we want to preserve exception state.  Rethrows should be handled with
+diff --git a/objc/runtime.h b/objc/runtime.h
+index 14cb274..cc05497 100644
+--- a/objc/runtime.h
++++ b/objc/runtime.h
+@@ -120,7 +120,18 @@ struct objc_super
+  * non-variadic functions, you must cast an IMP to the correct type before
+  * calling.
+  */
++#if defined(__APPLE__) && defined(__aarch64__) && !defined(__cplusplus)
++/*
++ * Darwin arm64 passes variadic arguments on the stack, not in registers, so calling a method (which is never
++ * variadic itself) through a variadic IMP puts its arguments where it does not look. GNUstep calls IMPs directly
++ * with arguments everywhere (fine on other AArch64 systems, where variadic arguments use the same registers).
++ * An unprototyped function pointer is called with the fixed-argument convention: arguments in registers, with
++ * the default promotions (char and short to int, float to double).
++ */
++typedef id (*IMP)();
++#else
+ typedef id (*IMP)(id, SEL, ...);
++#endif
+ /**
+  * Opaque type for Objective-C method metadata.
+  */
 diff --git a/objc_msgSend.aarch64.S b/objc_msgSend.aarch64.S
 index a41cba5..7f9e022 100644
 --- a/objc_msgSend.aarch64.S
