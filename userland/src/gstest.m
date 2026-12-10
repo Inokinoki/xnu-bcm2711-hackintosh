@@ -66,6 +66,11 @@ crashed(int sig, siginfo_t *si, void *ctx)
 	int i;
 
 	console("gstest: CRASH signal %d at address %p", sig, si->si_addr);
+	for (i = 0; i < 29; i += 4)
+		console("gstest:   x%d-x%d %016lx %016lx %016lx %016lx", i, i + 3,
+		    (unsigned long)uc->uc_mcontext->__ss.__x[i], (unsigned long)uc->uc_mcontext->__ss.__x[i + 1],
+		    (unsigned long)uc->uc_mcontext->__ss.__x[i + 2],
+		    i + 3 < 29 ? (unsigned long)uc->uc_mcontext->__ss.__x[i + 3] : 0UL);
 	where("pc", (uintptr_t)uc->uc_mcontext->__ss.__pc);
 	where("lr", (uintptr_t)uc->uc_mcontext->__ss.__lr);
 	for (i = 0; i < 24 && fp != NULL && ((uintptr_t)fp & 7) == 0; i++) {

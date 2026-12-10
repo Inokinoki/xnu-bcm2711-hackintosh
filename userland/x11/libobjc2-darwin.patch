@@ -33,7 +33,7 @@ index 3f07337..4212bb4 100644
  list(APPEND libobjc_CXX_SRCS ${libobjcxx_CXX_SRCS})
  target_sources(objc PRIVATE ${libobjc_CXX_SRCS})
 diff --git a/NSBlocks.m b/NSBlocks.m
-index 49eee9d..ec9b878 100644
+index 49eee9d..27426a7 100644
 --- a/NSBlocks.m
 +++ b/NSBlocks.m
 @@ -5,6 +5,7 @@
@@ -56,6 +56,29 @@ index 49eee9d..ec9b878 100644
  	// Initialize the metaclass
  	//metaClass->class_pointer = superclass->class_pointer;
  	//metaClass->super_class = superclass->class_pointer;
+diff --git a/arc.mm b/arc.mm
+index fbba14c..2034a51 100644
+--- a/arc.mm
++++ b/arc.mm
+@@ -433,6 +433,18 @@ static inline id autorelease(id obj)
+ 	//fprintf(stderr, "Autoreleasing %p\n", obj);
+ 	if (useARCAutoreleasePool)
+ 	{
++		// OBJC_CHECK_AUTORELEASE (debugging): read the class of each object now, so a pointer that is not an object
++		// crashes where it is autoreleased rather than when the pool is emptied
++		static int checkAutorelease = -1;
++		if (checkAutorelease < 0)
++		{
++			checkAutorelease = getenv("OBJC_CHECK_AUTORELEASE") != NULL;
++		}
++		if (checkAutorelease && nil != obj && !isSmallObject(obj))
++		{
++			volatile unsigned long info = classForObject(obj)->info;
++			(void)info;
++		}
+ 		struct arc_tls *tls = getARCThreadData();
+ 		if (NULL != tls)
+ 		{
 diff --git a/eh_personality.c b/eh_personality.c
 index d638d97..c4f82b2 100644
 --- a/eh_personality.c
