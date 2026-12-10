@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a QEMU screendump (PPM, P6) of the Xpi X server running Window Maker and userland/src/xpitest.c.
 
-  check-xpi.py SCREEN.ppm
+  check-xpi.py SCREEN.ppm [--gstest]
 
 What the screen must show (docs/x11-gnustep-plan.md, phases 1 and 2):
 - Window Maker's workspace background, solid (80, 80, 117) (its default WorkspaceBack, rgb:50/50/75, set by
@@ -11,8 +11,11 @@ What the screen must show (docs/x11-gnustep-plan.md, phases 1 and 2):
 - xpitest's orange (255, 128, 0) window at (100, 100), 300x200;
 - the X cursor (Window Maker's root cursor, black and white) at (812, 534), where three injected serial mouse
   reports of (100, 50) take it from the centre, and nothing left at the centre.
-The Clip (top left) is not probed: its workspace name depends on the font. Exits 1 and prints the mismatches; a
-swapped red and blue channel is reported as such.
+With --gstest (phase 3), also userland/src/gstest.m's GNUstep window: a 400x300 rectangle of (32, 160, 96)
+(its content view; the label and button on it cover a little), anywhere on the screen, with Window Maker's title
+bar above it.
+The Clip (top left) and the bottom left corner (application icons) are not probed. Exits 1 and prints the
+mismatches; a swapped red and blue channel is reported as such.
 """
 import sys
 
@@ -30,7 +33,7 @@ def main():
     at = lambda x, y: tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3])
     root, orange = (80, 80, 117), (255, 128, 0)
     exact = {
-        (200, 20): root, (w - 200, 20): root, (20, h - 20): root, (w - 20, h - 20): root, (600, 650): root,
+        (200, 20): root, (w - 200, 20): root, (40, 600): root, (w - 20, h - 20): root, (600, 650): root,
         (99, 150): root, (400, 150): root,                        # just outside the window's left and right edges
         (100, 100): orange, (399, 299): orange, (250, 200): orange,
     }
@@ -53,7 +56,34 @@ def main():
           (black, white, 'clear' if all(c == root for c in centre) else 'not clear'))
     print('%dx%d screen: %d of %d probes match, cursor %s' %
           (w, h, n - len(bad), n, 'ok' if cursor_ok else 'MISSING'))
-    sys.exit(1 if bad or not cursor_ok else 0)
+    gs_ok = True
+    if '--gstest' in sys.argv[2:]:
+        gs_ok = check_gstest(w, h, at, root)
+    sys.exit(1 if bad or not cursor_ok or not gs_ok else 0)
+
+
+def check_gstest(w, h, at, root):
+    green = (32, 160, 96)
+    pts = [(x, y) for y in range(h) for x in range(w) if at(x, y) == green]
+    if not pts:
+        print('gstest: no (32, 160, 96) pixels: window MISSING')
+        return False
+    x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts)
+    y0, y1 = min(p[1] for p in pts), max(p[1] for p in pts)
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    fill = len(pts) / float(bw * bh)
+    size_ok = abs(bw - 400) <= 2 and abs(bh - 300) <= 2 and fill >= 0.8
+    # Window Maker's title bar: the rows just above the content are neither the content nor the background, and
+    # have light (title text) and dark pixels
+    bar = [at(x, y) for y in range(max(0, y0 - 16), y0 - 2) for x in range(x0, x1 + 1)] if y0 > 16 else []
+    foreign = [c for c in bar if c != green and c != root]
+    light = sum(1 for c in foreign if min(c) >= 200)
+    dark = sum(1 for c in foreign if max(c) <= 80)
+    bar_ok = bool(bar) and len(foreign) >= 0.9 * len(bar) and light >= 10 and dark >= 10
+    print('gstest: (32, 160, 96) rectangle at (%d, %d) %dx%d, %.0f%% filled; title bar: %d of %d pixels foreign, '
+          '%d light, %d dark: window %s' % (x0, y0, bw, bh, 100 * fill, len(foreign), len(bar), light, dark,
+                                            'ok' if size_ok and bar_ok else 'WRONG'))
+    return size_ok and bar_ok
 
 
 if __name__ == '__main__':

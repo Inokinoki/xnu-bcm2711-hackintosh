@@ -82,6 +82,18 @@ case " $(sysctl -n kern.bootargs) " in
 		while [ ! -f /tmp/xpitest.moved ] && [ "$i" -lt 400 ]; do sleep 1; i=$((i + 1)); done
 		echo "rc: x11 pointer moved after ${i}s"
 		sleep 2
+		# a GNUstep AppKit window (phase 3), in a session of its own, with a writable home for its defaults; rc
+		# waits until it reports the window (GNUstep starts slowly on QEMU), while console output still shows
+		if [ -x /usr/GNUstep/bin/gstest ]; then
+			mkdir -p /tmp/gs
+			rm -f /tmp/gstest.shown
+			echo "rc: gstest"
+			HOME=/tmp/gs DISPLAY=:0 /usr/X11/bin/setsid /usr/GNUstep/bin/gstest &
+			i=0
+			while [ ! -f /tmp/gstest.shown ] && [ "$i" -lt 900 ]; do sleep 1; i=$((i + 1)); done
+			echo "rc: gstest window after ${i}s"
+			sleep 2
+		fi
 	fi ;;
 esac
 echo "rc: done USERLAND-SELFTEST-OK"

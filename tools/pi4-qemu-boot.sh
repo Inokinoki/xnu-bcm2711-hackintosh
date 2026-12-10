@@ -95,12 +95,25 @@ if [ -n "${MOUSE:-}" ] && [ -n "${MOUSE_WHEN:-}" ]; then
         send_mouse
     ) &
 fi
+# SHOT_WHEN=pattern: the screendump SHOT_DELAY (default 10) seconds after the console log has a line matching it
+# instead, SHOT_AFTER seconds after the start at the latest. SHOT_QUIT=1: stop QEMU after the screendump.
 if [ -n "${SHOT:-}" ]; then
     (
-        sleep "$(( ${SHOT_AFTER:-90} - 15 ))"
-        [ -z "${MOUSE:-}" ] || [ -n "${MOUSE_WHEN:-}" ] || send_mouse
-        sleep 12
-        python3 - "$OUT/mon.sock" "$SHOT" <<'PY' || true
+        if [ -n "${SHOT_WHEN:-}" ]; then
+            i=0
+            until grep -aq -- "$SHOT_WHEN" "$OUT/uart1.log" 2>/dev/null; do
+                sleep 0.5
+                i=$((i + 1))
+                [ "$i" -lt $(( ${SHOT_AFTER:-90} * 2 )) ] || break
+            done
+            echo "screendump: \"$SHOT_WHEN\" after $((i / 2)) s"
+            sleep "${SHOT_DELAY:-10}"
+        else
+            sleep "$(( ${SHOT_AFTER:-90} - 15 ))"
+            [ -z "${MOUSE:-}" ] || [ -n "${MOUSE_WHEN:-}" ] || send_mouse
+            sleep 12
+        fi
+        python3 - "$OUT/mon.sock" "$SHOT" "${SHOT_QUIT:-}" <<'PY' || true
 import socket, sys, time
 c = socket.socket(socket.AF_UNIX)
 c.connect(sys.argv[1])
@@ -108,6 +121,9 @@ time.sleep(0.5)
 c.recv(4096)
 c.sendall(('screendump %s\n' % sys.argv[2]).encode())
 time.sleep(2)
+if sys.argv[3]:
+    c.sendall(b'quit\n')
+    time.sleep(1)
 PY
     ) &
 fi

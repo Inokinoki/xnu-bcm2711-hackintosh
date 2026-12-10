@@ -2,8 +2,10 @@
  * gstest: a GNUstep AppKit client for the boot test (phase 3 of docs/x11-gnustep-plan.md).
  *
  * Opens a titled window "GSTEST" whose 400x300 content view is filled with rgb(32, 160, 96), with a label and a
- * button on it, then reports on the console and creates /tmp/gstest.shown (/etc/rc waits for it). The CI checks
- * the console line and finds the green rectangle on the screendump (tools/check-xpi.py).
+ * button on it, at (100, 30) in AppKit's bottom-left coordinates (clear of the screen centre and of the pointer's
+ * end point, which tools/check-xpi.py also looks at), then reports on the console and creates /tmp/gstest.shown
+ * (/etc/rc waits for it). The CI checks the console line and finds the green rectangle on the screendump
+ * (tools/check-xpi.py --gstest).
  *
  * Messages go to a freshly opened /dev/console: after /etc/rc ends, the console tty it handed down is revoked.
  */
@@ -66,7 +68,7 @@ console(const char *fmt, ...)
 	GSTestView *view;
 
 	console("gstest: launched");
-	window = [[NSWindow alloc] initWithContentRect:NSMakeRect(450, 100, 400, 300)
+	window = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 30, 400, 300)
 					     styleMask:NSTitledWindowMask | NSClosableWindowMask
 					       backing:NSBackingStoreBuffered
 						 defer:NO];

@@ -36,7 +36,7 @@ jobs:
   boot:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -143,11 +143,14 @@ jobs:
           # with the X server in the root, boot-arg x11=1: Xpi and xpitest on the framebuffer, a screendump near the
           # end, and three serial mouse reports as soon as xpitest's window is up (Window Maker running), while
           # /etc/rc still runs and waits for them (after rc the console is revoked and xpitest's pointer line would
-          # be lost) (docs/x11-gnustep-plan.md, phases 1 and 2). Window Maker's start makes this boot longer.
+          # be lost) (docs/x11-gnustep-plan.md, phases 1 and 2). Window Maker's start makes this boot longer, and
+          # GNUstep's gstest (phase 3), which rc waits for, more so: the screendump comes 15 s after rc is done
+          # (at 1750 s at the latest), and QEMU stops after it.
           secs=600
           if [ -f build/root/usr/X11/bin/Xpi ]; then
-            export MOUSE=1 MOUSE_WHEN="xpitest: XPITEST-PASS" EXTRA_BOOTARGS=x11=1 SHOT=$PWD/build/x11-screen.ppm SHOT_AFTER=840
-            secs=900
+            export MOUSE=1 MOUSE_WHEN="xpitest: XPITEST-PASS" EXTRA_BOOTARGS=x11=1 SHOT=$PWD/build/x11-screen.ppm
+            export SHOT_WHEN="rc: done USERLAND-SELFTEST-OK" SHOT_DELAY=15 SHOT_QUIT=1 SHOT_AFTER=1750
+            secs=1800
           fi
           SDIMG=build/sd.img MEM=2G CC=aarch64-elf-gcc OUT=$PWD/build/qemu-sd tools/pi4-qemu-boot.sh "$kernel" "$secs"
 
@@ -253,11 +256,17 @@ jobs:
           # framebuffer, Window Maker managing the screen (workspace background, dock, root cursor), xpitest's window,
           # and the injected pointer motion (3 x (100, 50) from the centre, no acceleration) in X and on the screen
           if [ -f build/root/usr/X11/bin/Xpi ]; then
-            grep -aE "Xpi|xpitest|rc: x11|rc: wmaker|wmaker|WINGs|wrlib|xkbcomp|Fatal|XKB|fontconfig" build/qemu-sd/uart1.log | grep -v "triggered unnest" || true
+            grep -aE "Xpi|xpitest|rc: x11|rc: wmaker|wmaker|WINGs|wrlib|xkbcomp|Fatal|XKB|fontconfig|gstest|GNUstep|NSException|gnustep|rc: gs" build/qemu-sd/uart1.log | grep -v "triggered unnest" || true
             grep -q "Xpi: framebuffer 1024x768" build/qemu-sd/uart1.log
             grep -q "xpitest: window manager after" build/qemu-sd/uart1.log
             grep -q "xpitest: XPITEST-PASS" build/qemu-sd/uart1.log
-            python3 tools/check-xpi.py build/x11-screen.ppm
+            # GNUstep (phase 3): gstest's titled window, its green content found on the screendump
+            gs=
+            if [ -f build/root/usr/GNUstep/bin/gstest ]; then
+              gs=--gstest
+              grep -q 'gstest: GSTEST-PASS window "GSTEST"' build/qemu-sd/uart1.log
+            fi
+            python3 tools/check-xpi.py build/x11-screen.ppm $gs
             grep -q "xpitest: pointer at 812 534" build/qemu-sd/uart1.log
           fi
 
