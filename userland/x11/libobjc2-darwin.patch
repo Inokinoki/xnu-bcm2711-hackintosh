@@ -32,6 +32,30 @@ index 3f07337..4212bb4 100644
  
  list(APPEND libobjc_CXX_SRCS ${libobjcxx_CXX_SRCS})
  target_sources(objc PRIVATE ${libobjc_CXX_SRCS})
+diff --git a/NSBlocks.m b/NSBlocks.m
+index 49eee9d..ec9b878 100644
+--- a/NSBlocks.m
++++ b/NSBlocks.m
+@@ -5,6 +5,7 @@
+ #include "objc/blocks_runtime.h"
+ #include "dtable.h"
+ #include <assert.h>
++#include <string.h>
+ 
+ #ifdef EMBEDDED_BLOCKS_RUNTIME
+ #define BLOCK_STORAGE OBJC_PUBLIC
+@@ -30,6 +31,11 @@ static struct objc_class _NSBlockMeta;
+ static void createNSBlockSubclass(Class superclass, Class newClass, 
+ 		Class metaClass, char *name)
+ {
++	// The block classes' storage belongs to the blocks runtime (libSystem's libclosure on Darwin: 32 words each),
++	// which need not be zero (on the macOS build runner it is not: plmerge crashed in init_protocols). Every field
++	// not set below (methods, protocols, ivars ...) must be empty.
++	memset(metaClass, 0, sizeof(struct objc_class));
++	memset(newClass, 0, sizeof(struct objc_class));
+ 	// Initialize the metaclass
+ 	//metaClass->class_pointer = superclass->class_pointer;
+ 	//metaClass->super_class = superclass->class_pointer;
 diff --git a/eh_personality.c b/eh_personality.c
 index d638d97..c4f82b2 100644
 --- a/eh_personality.c
