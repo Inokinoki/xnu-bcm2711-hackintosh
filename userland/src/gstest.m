@@ -183,6 +183,16 @@ main(int argc, const char **argv)
 	console("gstest: start");
 	pool = [NSAutoreleasePool new];
 	console("gstest: autorelease pool");
+	{
+		/* the backend bundle, loaded here first so that a failure says why (NSApplication only asserts) */
+		NSString *path = @"/usr/GNUstep/System/Library/Bundles/libgnustep-back-031.bundle";
+		NSString *exe = [[NSBundle bundleWithPath:path] executablePath];
+		void *h;
+
+		console("gstest: backend executable %s", exe ? [exe UTF8String] : "(none)");
+		h = exe ? dlopen([exe UTF8String], RTLD_LAZY | RTLD_GLOBAL) : NULL;
+		console("gstest: backend dlopen %s", h ? "ok" : dlerror());
+	}
 	[NSApplication sharedApplication];
 	console("gstest: application object up (backend loaded)");
 	delegate = [GSTest new];
