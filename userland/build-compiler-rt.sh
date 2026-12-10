@@ -7,8 +7,8 @@
 #
 # Added from upstream compiler-rt (llvmorg-17.0.6, the LLVM runtimes' version), since Apple's libcompiler_rt has them
 # and the toolchain's archive does not: __gcc_personality_v0 (C compiled with -fexceptions and cleanups, e.g.
-# libobjc2) and __clear_cache (sys_icache_invalidate on Darwin); __udivti3 (and __udivmodti4) when the archive lacks
-# it. They bind to libunwind and libsystem_platform, and compiler-rt's abort helper they pull in to libsystem_c's
+# libobjc2) and __clear_cache (sys_icache_invalidate on Darwin); __udivti3 and __udivmodti4, which the archive has
+# only hidden. They bind to libunwind and libsystem_platform, and compiler-rt's abort helper they pull in to libsystem_c's
 # __assert_rtn.
 set -eu
 mkdir -p "${1:?usage: $0 OUTROOT}/usr/lib/system"
@@ -28,15 +28,19 @@ CF="-target arm64-apple-macos13.0 -mcpu=cortex-a72 -O2 -isysroot $SDK"
 xcrun clang $CF -c "$HERE/src/chkstk_darwin.s" -o "$W/chkstk_darwin.o"
 xcrun clang $CF -fexceptions -c "$W/gcc_personality_v0.c" -o "$W/gcc_personality_v0.o"
 xcrun clang $CF -c "$W/clear_cache.c" -o "$W/clear_cache.o"
-# 128-bit division (__udivti3, from cairo) when the arm64 slice of the toolchain's archive lacks it
+# 128-bit division (__udivti3, from cairo): the toolchain's archive has it hidden (private extern), so the dylib
+# does not export it. Its members are taken out of a copy of the arm64 slice and upstream's are linked instead
+lipo -thin arm64 "$A" -output "$W/rt-arm64.a" 2>/dev/null || cp "$A" "$W/rt-arm64.a"
+nm -m "$W/rt-arm64.a" 2>/dev/null | grep -E '___udiv(ti3|modti4)$' || true
+for m in $(ar t "$W/rt-arm64.a" | grep -E '^(udivti3|udivmodti4)\.'); do ar d "$W/rt-arm64.a" "$m"; done
+ranlib "$W/rt-arm64.a"
+A=$W/rt-arm64.a
 EXTRA=
-if ! nm -arch arm64 "$A" 2>/dev/null | grep -q ' T ___udivti3$'; then
-	for f in udivti3.c udivmodti4.c; do
-		[ -f "$W/$f" ] || curl -fsSL --retry 4 -o "$W/$f" "https://raw.githubusercontent.com/llvm/llvm-project/$CRT_TAG/compiler-rt/lib/builtins/$f"
-		xcrun clang $CF -c "$W/$f" -o "$W/${f%.c}.o"
-		EXTRA="$EXTRA $W/${f%.c}.o"
-	done
-fi
+for f in udivti3.c udivmodti4.c; do
+	[ -f "$W/$f" ] || curl -fsSL --retry 4 -o "$W/$f" "https://raw.githubusercontent.com/llvm/llvm-project/$CRT_TAG/compiler-rt/lib/builtins/$f"
+	xcrun clang $CF -c "$W/$f" -o "$W/${f%.c}.o"
+	EXTRA="$EXTRA $W/${f%.c}.o"
+done
 xcrun clang -target arm64-apple-macos13.0 -isysroot "$SDK" -dynamiclib -nostdlib \
 	-install_name /usr/lib/system/libcompiler_rt.dylib -umbrella System \
 	-compatibility_version 1 -current_version 1 \
