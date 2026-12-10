@@ -6,21 +6,105 @@
 Merges the top-level dictionaries of the INPUT property lists into DESTINATION (later keys win) and writes it as
 an OpenStep (text) property list, as gnustep-make expects for a bundle's Info-gnustep.plist. Our plmerge is built
 for the Pi's root: on the runner, where Apple's Objective-C runtime is loaded next to libobjc2, it crashes before
-main. macOS's plutil reads the inputs (it takes OpenStep, XML and binary plists).
+main. Inputs may be OpenStep text (parsed here), XML or binary plists; a file that does not parse is an error.
 """
 import plistlib
-import subprocess
 import sys
 
 
+class Parser:
+    """OpenStep/GNUstep text property lists: { k = v; }, ( a, b ), "strings", bare words, <hex>, comments."""
+
+    def __init__(self, text):
+        self.t, self.i = text, 0
+
+    def ws(self):
+        t = self.t
+        while self.i < len(t):
+            if t[self.i].isspace():
+                self.i += 1
+            elif t.startswith('//', self.i):
+                j = t.find('\n', self.i)
+                self.i = len(t) if j < 0 else j + 1
+            elif t.startswith('/*', self.i):
+                j = t.find('*/', self.i + 2)
+                if j < 0:
+                    raise ValueError('unterminated comment')
+                self.i = j + 2
+            else:
+                break
+
+    def value(self):
+        self.ws()
+        c = self.t[self.i:self.i + 1]
+        if c == '{':
+            self.i += 1
+            d = {}
+            while True:
+                self.ws()
+                if self.t[self.i:self.i + 1] == '}':
+                    self.i += 1
+                    return d
+                k = self.value()
+                self.ws()
+                self.expect('=')
+                d[k] = self.value()
+                self.ws()
+                self.expect(';')
+        if c == '(':
+            self.i += 1
+            a = []
+            while True:
+                self.ws()
+                if self.t[self.i:self.i + 1] == ')':
+                    self.i += 1
+                    return a
+                a.append(self.value())
+                self.ws()
+                if self.t[self.i:self.i + 1] == ',':
+                    self.i += 1
+        if c == '"':
+            self.i += 1
+            out = []
+            while True:
+                ch = self.t[self.i]
+                self.i += 1
+                if ch == '"':
+                    return ''.join(out)
+                if ch == '\\':
+                    e = self.t[self.i]
+                    self.i += 1
+                    out.append({'n': '\n', 't': '\t', 'r': '\r'}.get(e, e))
+                else:
+                    out.append(ch)
+        if c == '<':
+            j = self.t.index('>', self.i)
+            raw = self.t[self.i + 1:j]
+            self.i = j + 1
+            return bytes.fromhex(''.join(raw.split()))
+        j = self.i
+        while j < len(self.t) and (self.t[j].isalnum() or self.t[j] in '_$+/:.-'):
+            j += 1
+        if j == self.i:
+            raise ValueError('unexpected %r at %d' % (c, self.i))
+        word, self.i = self.t[self.i:j], j
+        return word
+
+    def expect(self, ch):
+        if self.t[self.i:self.i + 1] != ch:
+            raise ValueError('expected %r at %d' % (ch, self.i))
+        self.i += 1
+
+
 def load(path):
-    try:
-        xml = subprocess.run(['plutil', '-convert', 'xml1', '-o', '-', path], check=True,
-                             capture_output=True).stdout
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return {}
-    value = plistlib.loads(xml)
-    return value if isinstance(value, dict) else {}
+    data = open(path, 'rb').read()
+    if data.startswith(b'bplist') or data.lstrip().startswith(b'<?xml'):
+        value = plistlib.loads(data)
+    else:
+        value = Parser(data.decode('utf-8')).value()
+    if not isinstance(value, dict):
+        raise ValueError('%s: not a dictionary' % path)
+    return value
 
 
 def quote(s):
