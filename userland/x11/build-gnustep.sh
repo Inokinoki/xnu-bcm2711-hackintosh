@@ -193,7 +193,8 @@ set +x
 echo "=== install names"
 
 # final install names: no OUTROOT prefix anywhere
-rename_dylibs "s|^$OUT/|/|" "$OUT$G" "$OUT$X"
+# (and no "/./": gnustep-make's absolute install names are LIBRARIES/./libX.dylib)
+rename_dylibs "s|^$OUT/|/|; s|/\\./|/|g" "$OUT$G" "$OUT$X"
 
 du -sh "$OUT$G" "$OUT$G"/System/Library/*
 find "$OUT$G/System/Library/Libraries" "$OUT$G/System/Library/Bundles" -maxdepth 2 | sort | head -40
