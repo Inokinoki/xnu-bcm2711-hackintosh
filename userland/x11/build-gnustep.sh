@@ -135,18 +135,12 @@ grep -E "^#define (HAVE_LOAD_METHOD|GS_FAKE_MAIN|HAVE_POLL_F|USE_LIBFFI|HAVE_FFI
 make -C "$WORK/src/gnustep-base-1.30.0" -j"$NCPU"
 make -C "$WORK/src/gnustep-base-1.30.0" install >/dev/null
 
-# base on the runner: the later builds run its plmerge. A failure is rerun under lldb for a backtrace
-smoke() {
-	"$@" && return 0
-	echo "--- $* failed ($?); under lldb:"
-	lldb --batch -o run -k "thread backtrace all" -k "register read" -k "image list" -k quit -- "$@" 2>&1 | tail -150
-	exit 1
-}
-echo "=== base smoke test"
-echo '{ A = 1; }' > "$WORK/a.plist"
-echo '{ B = 2; }' > "$WORK/b.plist"
-smoke "$OUT$G/System/Tools/plmerge" "$WORK/a.plist" "$WORK/b.plist"
-cat "$WORK/a.plist"
+# gnustep-make runs plmerge for bundles' Info-gnustep.plist (gnustep-back's). Ours is built for the Pi: on the
+# runner, with Apple's Objective-C runtime loaded next to libobjc2, it crashes before main. A host stand-in
+# (userland/x11/plmerge-host) comes first in PATH instead
+mkdir -p "$WORK/hostbin"
+ln -sf "$HERE/x11/plmerge-host" "$WORK/hostbin/plmerge"
+export PATH="$WORK/hostbin:$PATH"
 
 # gnustep-gui: TIFF only (libtiff from build-x11.sh); no JPEG, PNG, GIF, ImageMagick, ICU, aspell, sound,
 # speech, CUPS
