@@ -62,8 +62,17 @@ rename_dylibs() {
 			new=$(echo "$dep" | sed "$filter")
 			[ "$new" = "$dep" ] || { install_name_tool -change "$dep" "$new" "$f"; changed=1; }
 		done
-		[ -z "$changed" ] || codesign -f -s - "$f" 2>/dev/null
+		[ -z "$changed" ] || adhoc_sign "$f"
 	done
+}
+
+# ad-hoc signature after install_name_tool. Signed as a copy outside any folder: codesign takes the executable
+# of a GNUstep bundle (X.bundle/X, no Contents/) for part of a bundle and refuses it
+adhoc_sign() {
+	cp "$1" "$WORK/sign.tmp"
+	codesign -f -s - "$WORK/sign.tmp" || { echo "codesign failed: $1"; exit 1; }
+	cat "$WORK/sign.tmp" > "$1"
+	rm -f "$WORK/sign.tmp"
 }
 
 # autotools package, built in its source tree: NAME [configure options]
