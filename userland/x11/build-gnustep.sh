@@ -156,6 +156,13 @@ export PATH="$WORK/hostbin:$PATH"
 at gnustep-gui-0.31.1 $CROSS --with-tiff-include="$OUT$X/include" --with-tiff-library="$OUT$X/lib" \
 	--disable-jpeg --disable-png --disable-ungif --disable-libgif --disable-imagemagick --disable-icu \
 	--disable-aspell --disable-sound --disable-speech --disable-speech-recognizer --disable-cups
+# gnustep-gui-noxml.c: the NSXMLElement class reference of the XIB/storyboard loaders (no NSXML in base)
+if ! grep -q gnustep-gui-noxml.c "$WORK/src/gnustep-gui-0.31.1/Source/GNUmakefile"; then
+	cp "$HERE/x11/gnustep-gui-noxml.c" "$WORK/src/gnustep-gui-0.31.1/Source/"
+	sed -i '' 's/^libgnustep-gui_C_FILES =$/libgnustep-gui_C_FILES = gnustep-gui-noxml.c/' \
+		"$WORK/src/gnustep-gui-0.31.1/Source/GNUmakefile"
+	grep -q gnustep-gui-noxml.c "$WORK/src/gnustep-gui-0.31.1/Source/GNUmakefile"
+fi
 make -C "$WORK/src/gnustep-gui-0.31.1" -j"$NCPU"
 make -C "$WORK/src/gnustep-gui-0.31.1" install >/dev/null
 
