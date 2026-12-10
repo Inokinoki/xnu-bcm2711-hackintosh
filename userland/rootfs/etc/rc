@@ -87,12 +87,8 @@ case " $(sysctl -n kern.bootargs) " in
 		if [ -x /usr/GNUstep/bin/gstest ]; then
 			mkdir -p /tmp/gs
 			rm -f /tmp/gstest.shown
-			# Foundation alone first (a base tool), then gstest; OBJC_CHECK_AUTORELEASE (our libobjc2 patch): a
-			# pointer that is not an object crashes where it is autoreleased, and gstest's crash report shows where
-			HOME=/tmp/gs /usr/GNUstep/System/Tools/gspath paths 2>&1 | head -5
-			echo "rc: gspath exit ${PIPESTATUS[0]}"
 			echo "rc: gstest"
-			HOME=/tmp/gs DISPLAY=:0 OBJC_CHECK_AUTORELEASE=1 /usr/X11/bin/setsid /usr/GNUstep/bin/gstest &
+			HOME=/tmp/gs DISPLAY=:0 /usr/X11/bin/setsid /usr/GNUstep/bin/gstest &
 			gs=$!
 			i=0
 			while [ ! -f /tmp/gstest.shown ] && [ "$i" -lt 900 ] && kill -0 "$gs" 2>/dev/null; do

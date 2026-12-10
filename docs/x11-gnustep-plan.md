@@ -114,8 +114,50 @@ dirty rectangles into the framebuffer and XTEST to inject input.
      `xpitest: XPITEST-PASS`, `xpitest: pointer at 812 534` (three reports of (100, 50) from the centre, no
      acceleration) and `tools/check-xpi.py`: background, Dock tile gradient, orange window (13 probes), and the
      black-and-white cursor at (812, 534) with nothing left at the centre.
-3. **GNUstep.** libffi, gnustep-make/base/gui/back; CI: a test app opens a window with a known title and colour
-   at a fixed position; screendump check. Then GWorkspace.
+3. **GNUstep: done for a test app; GWorkspace next.** gnustep-make 2.9.2, gnustep-base 1.30.0, gnustep-gui
+   0.31.1 and gnustep-back 0.31.0 (X11 server, cairo graphics) with libffi 3.4.8, built by
+   `userland/x11/build-gnustep.sh` into `/usr/GNUstep` (GNUstep's own layout: `System/Library/Libraries`,
+   `System/Tools`, `System/Library/Bundles`); cairo 1.18.2 (Xlib/Xrender, FreeType, fontconfig, PDF/PS through our
+   libz) comes from `build-x11.sh`. `gstest` (`userland/src/gstest.m`) opens a titled window "GSTEST" whose
+   400x300 content is rgb(32, 160, 96), with a label and a button; Window Maker decorates it. The SD boot with
+   `x11=1` starts it from `/etc/rc` after Window Maker and xpitest; it reports its window about 16 s later. What it
+   took:
+   - **Darwin's variadic convention.** libobjc2's `IMP` is `id (*)(id, SEL, ...)`, and GNUstep calls IMPs
+     directly with arguments everywhere (`(*autorelease_imp)(autorelease_class, autorelease_sel, self)`). Darwin
+     arm64 passes variadic arguments on the stack, while the method reads registers: Foundation crashed at once
+     (`+[NSAutoreleasePool addObject:]` got a junk pointer, found when the pool was emptied). The Darwin patch makes
+     `IMP` unprototyped (`id (*)()`) for C and Objective-C on Darwin arm64: such calls use the fixed-argument
+     convention, with the default promotions (`float` arguments become `double`; GNUstep's `CGFloat` is `double`).
+     C++ keeps the variadic type (libobjc2's one such call is cast).
+   - **Cross-mode configures.** Test programs could not run on the runner (our libraries are not installed there),
+     so every configure runs with `--host` != `--build`; gnustep-base's answers are in
+     `userland/x11/gnustep-base-cross.config`. Library combo `ng-gnu-gnu` with `--with-runtime-abi=gnustep-1.9`.
+     No iconv, ICU, libxml2, TLS, zeroconf, libdispatch, curl in base (the SDK has some, which configure would
+     otherwise pick); TIFF only in gui (no PNG/JPEG/GIF/CUPS/sound).
+   - **Building into a root the runner does not have.** gnustep-make is installed with `DESTDIR`; the rest builds
+     against a copy of `GNUstep.conf` with every path moved into the output root, with absolute install names there
+     (libobjc2, libffi and the X libraries are renamed into it first), all stripped at the end. gnustep-make's
+     `plmerge` (bundle Info plists) is `userland/x11/plmerge-host` on the runner: ours crashes there, where Apple's
+     Objective-C runtime is loaded next to libobjc2. The X root is cached in CI by its inputs.
+   - **`objc-cc`** now also compiles without `-o` and compiles-and-links in one command (configure tests).
+   - **libobjc2:** block classes are cleared before they become NSObject subclasses (their storage is
+     libclosure's, not ours); `OBJC_CHECK_AUTORELEASE=1` (debugging) reads each autoreleased object's class at
+     once, so a non-object crashes where it is autoreleased.
+   - **Symbols our root lacked:** `__exp10`/`__exp10f` in libm (clang turns `pow(10, x)` into them);
+     `__udivti3` for cairo, linked from the toolchain's builtins archive (its copy is a private external, so
+     libcompiler_rt cannot export it); gnustep-gui's NSXMLElement class reference (XIB/storyboard loaders, no NSXML
+     without libxml2) is defined by `userland/x11/gnustep-gui-noxml.c`.
+   - Smaller ones: `OS_OBJECT_USE_OBJC=0` (Foundation.h includes the SDK's dispatch.h); gnustep-back's libXmu
+     call (PseudoColor standard colormaps) dropped and its libXt test removed (unused); cairo's `FT_Color`
+     declaration for COLR v1 without PNG (`cairo-ft-color.patch`); `GNUSTEP_INSTALLATION_DOMAIN=SYSTEM` for the
+     build as well as the install; no `/./` in install names; cairo-trace dropped; GNUstep bundle executables
+     re-signed as copies outside the bundle.
+   - `gstest` reports a crash on the console (signal, registers, frames as image+offset), which is how the IMP
+     problem was found; it also opens the backend bundle itself first, so a load failure prints `dlerror`.
+   - The boot test now takes the screendump 15 s after `/etc/rc` ends and stops QEMU (`SHOT_WHEN`, `SHOT_QUIT` in
+     `tools/pi4-qemu-boot.sh`; at 1750 s at the latest). CI checks `gstest: GSTEST-PASS window "GSTEST"` and
+     `tools/check-xpi.py --gstest`: the 400x300 green rectangle (anywhere) with Window Maker's title bar above it.
+   - Next: GWorkspace (the workspace manager), which needs more of gui (NSWorkspace, services, gpbs).
 4. **Docs.** README, `docs/hardware-boot-plan.md` phase 3.
 
 ## Risks
