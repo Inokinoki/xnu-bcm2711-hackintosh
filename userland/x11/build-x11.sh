@@ -165,9 +165,12 @@ if [ ! -f "$WORK/src/cairo-1.18.2/.ftcolor" ]; then
 	(cd "$WORK/src/cairo-1.18.2" && patch -p1 < "$HERE/x11/cairo-ft-color.patch")
 	touch "$WORK/src/cairo-1.18.2/.ftcolor"
 fi
+# 128-bit division (__udivti3): linked from the toolchain's builtins archive, ahead of libSystem; our
+# libcompiler_rt does not export it (the archive has it as a private external)
+(export LDFLAGS="$LDFLAGS $(xcrun clang -print-resource-dir)/lib/darwin/libclang_rt.osx.a"
 ms cairo-1.18.2 -Dquartz=disabled -Dxlib=enabled -Dxcb=disabled -Dxlib-xcb=disabled -Dpng=disabled \
 	-Dzlib=enabled -Dfontconfig=enabled -Dfreetype=enabled -Dtee=disabled -Dglib=disabled -Dspectre=disabled \
-	-Dsymbol-lookup=disabled -Dtests=disabled -Dgtk2-utils=disabled -Ddwrite=disabled -Dgtk_doc=false
+	-Dsymbol-lookup=disabled -Dtests=disabled -Dgtk2-utils=disabled -Ddwrite=disabled -Dgtk_doc=false)
 
 # test client, and setsid (for starting X programs from /etc/rc outside its process group)
 clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \
