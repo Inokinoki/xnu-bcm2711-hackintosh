@@ -89,9 +89,13 @@ case " $(sysctl -n kern.bootargs) " in
 			rm -f /tmp/gstest.shown
 			echo "rc: gstest"
 			HOME=/tmp/gs DISPLAY=:0 /usr/X11/bin/setsid /usr/GNUstep/bin/gstest &
+			gs=$!
 			i=0
-			while [ ! -f /tmp/gstest.shown ] && [ "$i" -lt 900 ]; do sleep 1; i=$((i + 1)); done
-			echo "rc: gstest window after ${i}s"
+			while [ ! -f /tmp/gstest.shown ] && [ "$i" -lt 900 ] && kill -0 "$gs" 2>/dev/null; do
+				sleep 1
+				i=$((i + 1))
+			done
+			if [ -f /tmp/gstest.shown ]; then echo "rc: gstest window after ${i}s"; else echo "rc: gstest no window after ${i}s"; fi
 			sleep 2
 		fi
 	fi ;;
