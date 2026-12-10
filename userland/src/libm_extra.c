@@ -20,6 +20,12 @@ struct __float2 __sincosf_stret(float x) { struct __float2 r = { sinf(x), cosf(x
 struct __double2 __sincos_stret(double x) { struct __double2 r = { sin(x), cos(x) }; return r; }
 
 /*
+ * Likewise pow(10, x) becomes __exp10(x) (Apple libm; gnustep-base and cairo have it). -fno-builtin keeps these pow.
+ */
+double __exp10(double x) { return pow(10.0, x); }
+float __exp10f(float x) { return powf(10.0f, x); }
+
+/*
  * <fenv.h> on arm64 Darwin: fenv_t is { __fpsr, __fpcr }, the exception flags live in FPSR and the rounding mode
  * in FPCR bits 23:22. openlibm has no aarch64 fenv for Darwin and Apple's libm is closed.
  */
