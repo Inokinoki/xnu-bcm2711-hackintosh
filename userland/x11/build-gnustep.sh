@@ -1,7 +1,7 @@
 #!/bin/sh
 # GNUstep for the BCM2711 userland (phase 3 of docs/x11-gnustep-plan.md): libffi, gnustep-make, gnustep-base,
-# gnustep-gui, gnustep-back (X11 server, cairo graphics) and the gstest client, as plain arm64 for the Cortex-A72
-# against our libSystem, libobjc2 (build-libobjc2.sh) and the X libraries (build-x11.sh), installed under
+# gnustep-gui, gnustep-back (X11 server, cairo graphics), GWorkspace and the gstest client, as plain arm64 for the
+# Cortex-A72 against our libSystem, libobjc2 (build-libobjc2.sh) and the X libraries (build-x11.sh), installed under
 # /usr/GNUstep (GNUstep's own "gnustep" layout: System/Library/Libraries, System/Tools, ...).
 #
 #   userland/x11/build-gnustep.sh WORKDIR OUTROOT
@@ -181,6 +181,13 @@ at gnustep-back-0.31.0 $CROSS --enable-server=x11 --enable-graphics=cairo --disa
 make -C "$WORK/src/gnustep-back-0.31.0" -j"$NCPU"
 make -C "$WORK/src/gnustep-back-0.31.0" install >/dev/null
 
+# GWorkspace, the workspace manager: file viewer, desktop, inspector, recycler and their tools (ddbd, fswatcher
+# by polling: no inotify on Darwin). No GWMetadata (it needs sqlite). Its Inspector looks for PDFKit only in the
+# GNUstep header folders, so there is no PDF viewer either
+at gworkspace-1.1.0 $CROSS
+make -C "$WORK/src/gworkspace-1.1.0" -j"$NCPU"
+make -C "$WORK/src/gworkspace-1.1.0" install >/dev/null
+
 # gstest (userland/src/gstest.m)
 echo "=== gstest"
 mkdir -p "$OUT$G/bin"
@@ -197,7 +204,9 @@ echo "=== install names"
 rename_dylibs "s|^$OUT/|/|; s|/\\./|/|g" "$OUT$G" "$OUT$X"
 
 du -sh "$OUT$G" "$OUT$G"/System/Library/*
-find "$OUT$G/System/Library/Libraries" "$OUT$G/System/Library/Bundles" -maxdepth 2 | sort | head -40
+find "$OUT$G/System/Library/Libraries" "$OUT$G/System/Library/Bundles" "$OUT$G/System/Library/Frameworks" \
+	"$OUT$G/System/Applications" -maxdepth 2 | sort | head -80
+otool -L "$OUT$G/System/Applications/GWorkspace.app/GWorkspace"
 ls -l "$OUT$G/System/Tools" "$OUT$G/bin"
 otool -L "$OUT$G/bin/gstest" "$OUT$G"/System/Library/Libraries/libgnustep-base.dylib \
 	"$OUT$G"/System/Library/Libraries/libgnustep-gui.dylib \

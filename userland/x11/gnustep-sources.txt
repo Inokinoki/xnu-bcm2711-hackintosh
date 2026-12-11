@@ -4,3 +4,4 @@ gnustep-make-2.9.2        https://github.com/gnustep/tools-make/releases/downloa
 gnustep-base-1.30.0       https://github.com/gnustep/libs-base/releases/download/base-1_30_0/gnustep-base-1.30.0.tar.gz 00b5bc4179045b581f9f9dc3751b800c07a5d204682e3e0eddd8b5e5dee51faa
 gnustep-gui-0.31.1        https://github.com/gnustep/libs-gui/releases/download/gui-0_31_1/gnustep-gui-0.31.1.tar.gz b5bf50bf86a391e541d3d37fe600175e95e5a004180d43b55aee9ca1d575e8f9
 gnustep-back-0.31.0       https://github.com/gnustep/libs-back/releases/download/back-0_31_0/gnustep-back-0.31.0.tar.gz 04ca1a2d0b46f79b4dfd47c17d7e06f41d079cc5e1dbb45c239f7c3dec95d2ee
+gworkspace-1.1.0          https://github.com/gnustep/apps-gworkspace/releases/download/gworkspace-1_0_0/gworkspace-1.1.0.tar.gz ce304eb558100082c8e44a334f3c8ee692a0946d8106bc1a66a5490b14ff3f3c

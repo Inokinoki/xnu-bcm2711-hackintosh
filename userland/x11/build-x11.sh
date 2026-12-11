@@ -178,6 +178,9 @@ rm -rf "$OUT$X/lib/cairo" "$OUT$X/bin/cairo-trace"
 clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xpitest.c" -L"$OUT$X/lib" -lX11 \
 	-o "$OUT$X/bin/xpitest"
 clang -target arm64-apple-macos13.0 $CFLAGS "$HERE/src/setsid.c" -o "$OUT$X/bin/setsid"
+# xwait: waits for a window by name and reports where it is (the boot test's GNUstep checks)
+clang -target arm64-apple-macos13.0 $CFLAGS -I"$OUT$X/include" "$HERE/src/xwait.c" -L"$OUT$X/lib" -lX11 \
+	-o "$OUT$X/bin/xwait"
 
 # meson gives its libraries @rpath install names: point them, and references to them, at /usr/X11/lib
 for f in $(find "$OUT$X/lib" "$OUT$X/bin" -type f); do

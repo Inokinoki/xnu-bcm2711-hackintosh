@@ -256,7 +256,7 @@ jobs:
           # framebuffer, Window Maker managing the screen (workspace background, dock, root cursor), xpitest's window,
           # and the injected pointer motion (3 x (100, 50) from the centre, no acceleration) in X and on the screen
           if [ -f build/root/usr/X11/bin/Xpi ]; then
-            grep -aE "Xpi|xpitest|rc: x11|rc: wmaker|wmaker|WINGs|wrlib|xkbcomp|Fatal|XKB|fontconfig|gstest|GNUstep|NSException|gnustep|rc: gs" build/qemu-sd/uart1.log | grep -v "triggered unnest" || true
+            grep -aE "Xpi|xpitest|rc: x11|rc: wmaker|wmaker|WINGs|wrlib|xkbcomp|Fatal|XKB|fontconfig|gstest|GNUstep|NSException|gnustep|rc: gs|rc: gworkspace|GWorkspace|xwait|fswatcher|ddbd" build/qemu-sd/uart1.log | grep -v "triggered unnest" || true
             grep -q "Xpi: framebuffer 1024x768" build/qemu-sd/uart1.log
             grep -q "xpitest: window manager after" build/qemu-sd/uart1.log
             grep -q "xpitest: XPITEST-PASS" build/qemu-sd/uart1.log
@@ -266,7 +266,15 @@ jobs:
               gs=--gstest
               grep -q 'gstest: GSTEST-PASS window "GSTEST"' build/qemu-sd/uart1.log
             fi
-            python3 tools/check-xpi.py build/x11-screen.ppm $gs
+            # GWorkspace (phase 3): its root file viewer, found by name in X by xwait, drawn where rc placed it
+            win=
+            if [ -x build/root/usr/GNUstep/System/Applications/GWorkspace.app/GWorkspace ]; then
+              line=$(grep -a 'xwait: window "File Viewer" at' build/qemu-sd/uart1.log | head -1)
+              echo "$line"
+              [ -n "$line" ]
+              win="--window $(echo "$line" | sed -E 's/.* at ([0-9]+) ([0-9]+) ([0-9]+)x([0-9]+) .*/\1,\2,\3,\4/')"
+            fi
+            python3 tools/check-xpi.py build/x11-screen.ppm $gs $win
             grep -q "xpitest: pointer at 812 534" build/qemu-sd/uart1.log
           fi
 

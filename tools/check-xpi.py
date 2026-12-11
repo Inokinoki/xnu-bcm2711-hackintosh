@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a QEMU screendump (PPM, P6) of the Xpi X server running Window Maker and userland/src/xpitest.c.
 
-  check-xpi.py SCREEN.ppm [--gstest]
+  check-xpi.py SCREEN.ppm [--gstest] [--window X,Y,W,H]
 
 What the screen must show (docs/x11-gnustep-plan.md, phases 1 and 2):
 - Window Maker's workspace background, solid (80, 80, 117) (its default WorkspaceBack, rgb:50/50/75, set by
@@ -14,6 +14,9 @@ What the screen must show (docs/x11-gnustep-plan.md, phases 1 and 2):
 With --gstest (phase 3), also userland/src/gstest.m's GNUstep window: a 400x300 rectangle of (32, 160, 96)
 (its content view; the label and button on it cover a little), anywhere on the screen, with Window Maker's title
 bar above it.
+With --window (GWorkspace's file viewer, its content as xwait reports it): the rectangle lies in the screen's
+free upper right (clear of the centre, the pointer's end point, the Dock and the probes) and is drawn: at least
+90% of its pixels are neither the background nor gstest's green.
 The Clip (top left) and the bottom left corner (application icons) are not probed. Exits 1 and prints the
 mismatches; a swapped red and blue channel is reported as such.
 """
@@ -59,7 +62,26 @@ def main():
     gs_ok = True
     if '--gstest' in sys.argv[2:]:
         gs_ok = check_gstest(w, h, at, root)
-    sys.exit(1 if bad or not cursor_ok or not gs_ok else 0)
+    win_ok = True
+    if '--window' in sys.argv[2:]:
+        x, y, ww, wh = (int(v) for v in sys.argv[sys.argv.index('--window') + 1].split(','))
+        win_ok = check_window(w, h, at, root, x, y, ww, wh)
+    sys.exit(1 if bad or not cursor_ok or not gs_ok or not win_ok else 0)
+
+
+def check_window(w, h, at, root, x, y, ww, wh):
+    green = (32, 160, 96)
+    inside = 0 <= x and 0 <= y and x + ww <= w and y + wh <= h and ww >= 100 and wh >= 100
+    # the free area: right of the screen centre's box and of the orange window, above the pointer's end point,
+    # left of the Dock column
+    placed = inside and x >= 540 and y >= 40 and x + ww <= 950 and y + wh <= 520
+    pts = [at(px, py) for py in range(y, y + wh) for px in range(x, x + ww)] if inside else []
+    drawn = sum(1 for c in pts if c != root and c != green)
+    ok = placed and pts and drawn >= 0.9 * len(pts)
+    print('window at (%d, %d) %dx%d: %s, %d of %d pixels drawn: %s' %
+          (x, y, ww, wh, 'in the free area' if placed else 'NOT in the free area', drawn, len(pts),
+           'ok' if ok else 'WRONG'))
+    return bool(ok)
 
 
 def check_gstest(w, h, at, root):

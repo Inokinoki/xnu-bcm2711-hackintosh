@@ -4,7 +4,7 @@ name: userland-x11
 # root of their own (/usr/X11, /usr/GNUstep) that userland-boot merges into the base root.
 # Phase 0: GNUstep's Objective-C runtime (libobjc2) and its test program. Phase 1: the X server (Xpi) and the X
 # libraries it needs, with the xpitest client. Phase 2: client libraries, Xft, fontconfig, fonts and Window Maker.
-# Phase 3: cairo, libffi, GNUstep (make, base, gui, back) and the gstest client.
+# Phase 3: cairo, libffi, GNUstep (make, base, gui, back), the gstest client and GWorkspace.
 
 on:
   workflow_dispatch:
@@ -20,6 +20,7 @@ on:
       - "userland/src/cxxtest.cc"
       - "userland/src/xpitest.c"
       - "userland/src/setsid.c"
+      - "userland/src/xwait.c"
       - "userland/src/gstest.m"
       - "userland/src/iokit-lite/**"
       - "tools/check-arm64-plain.sh"
@@ -61,7 +62,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/x11-cache
-          key: x11-root-${{ hashFiles('userland/x11/build-libobjc2.sh', 'userland/x11/build-x11.sh', 'userland/x11/sources.txt', 'userland/x11/objc-cc', 'userland/x11/libobjc2-darwin.patch', 'userland/x11/xorg-server-xpi.patch', 'userland/x11/cairo-ft-color.patch', 'userland/src/objctest.m', 'userland/src/cxxtest.cc', 'userland/src/xpitest.c', 'userland/src/setsid.c', 'userland/src/iokit-lite/**') }}
+          key: x11-root-${{ hashFiles('userland/x11/build-libobjc2.sh', 'userland/x11/build-x11.sh', 'userland/x11/sources.txt', 'userland/x11/objc-cc', 'userland/x11/libobjc2-darwin.patch', 'userland/x11/xorg-server-xpi.patch', 'userland/x11/cairo-ft-color.patch', 'userland/src/objctest.m', 'userland/src/cxxtest.cc', 'userland/src/xpitest.c', 'userland/src/setsid.c', 'userland/src/xwait.c', 'userland/src/iokit-lite/**') }}
 
       - name: Cached X root
         if: steps.xcache.outputs.cache-hit == 'true'

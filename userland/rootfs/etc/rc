@@ -98,6 +98,17 @@ case " $(sysctl -n kern.bootargs) " in
 			if [ -f /tmp/gstest.shown ]; then echo "rc: gstest window after ${i}s"; else echo "rc: gstest no window after ${i}s"; fi
 			sleep 2
 		fi
+		# GWorkspace (phase 3), the workspace manager: without its desktop (a full-screen window that would hide
+		# Window Maker's), its root file viewer placed in the screen's free upper right (AppKit coordinates, from
+		# the bottom left). xwait reports the viewer window by name and position while console output still shows
+		GW=/usr/GNUstep/System/Applications/GWorkspace.app/GWorkspace
+		if [ -x "$GW" ]; then
+			echo "rc: gworkspace"
+			HOME=/tmp/gs DISPLAY=:0 PATH=/usr/GNUstep/System/Tools:/usr/X11/bin:$PATH /usr/X11/bin/setsid "$GW" \
+				-no_desktop YES -root_viewer '{ geometry = "560 388 380 300 0 0 1024 768 "; }' &
+			DISPLAY=:0 /usr/X11/bin/xwait "File Viewer" 600
+			sleep 5
+		fi
 	fi ;;
 esac
 echo "rc: done USERLAND-SELFTEST-OK"
