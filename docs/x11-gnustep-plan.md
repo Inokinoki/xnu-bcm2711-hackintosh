@@ -114,7 +114,7 @@ dirty rectangles into the framebuffer and XTEST to inject input.
      `xpitest: XPITEST-PASS`, `xpitest: pointer at 812 534` (three reports of (100, 50) from the centre, no
      acceleration) and `tools/check-xpi.py`: background, Dock tile gradient, orange window (13 probes), and the
      black-and-white cursor at (812, 534) with nothing left at the centre.
-3. **GNUstep: done for a test app; GWorkspace next.** gnustep-make 2.9.2, gnustep-base 1.30.0, gnustep-gui
+3. **GNUstep: done (test app and GWorkspace).** gnustep-make 2.9.2, gnustep-base 1.30.0, gnustep-gui
    0.31.1 and gnustep-back 0.31.0 (X11 server, cairo graphics) with libffi 3.4.8, built by
    `userland/x11/build-gnustep.sh` into `/usr/GNUstep` (GNUstep's own layout: `System/Library/Libraries`,
    `System/Tools`, `System/Library/Bundles`); cairo 1.18.2 (Xlib/Xrender, FreeType, fontconfig, PDF/PS through our
@@ -157,7 +157,24 @@ dirty rectangles into the framebuffer and XTEST to inject input.
    - The boot test now takes the screendump 15 s after `/etc/rc` ends and stops QEMU (`SHOT_WHEN`, `SHOT_QUIT` in
      `tools/pi4-qemu-boot.sh`; at 1750 s at the latest). CI checks `gstest: GSTEST-PASS window "GSTEST"` and
      `tools/check-xpi.py --gstest`: the 400x300 green rectangle (anywhere) with Window Maker's title bar above it.
-   - Next: GWorkspace (the workspace manager), which needs more of gui (NSWorkspace, services, gpbs).
+   - **GWorkspace 1.1.0** (the workspace manager) is built by the same script into
+     `/usr/GNUstep/System/Applications/GWorkspace.app`, with its frameworks (FSNode, DBKit, Inspector, Operation)
+     and helpers (fswatcher, ddbd, Recycler). `/etc/rc` starts it after gstest with `-no_desktop YES` and the file
+     viewer's geometry set to the screen's free upper right, then `xwait "File Viewer"` reports where the viewer
+     is drawn. The viewer shows `/` with the host icon and the directory browser; gdnc, gpbs, fswatcher and ddbd
+     start on their own. What it took:
+     - its subprojects built in dependency order, each framework given a `libNAME.dylib` link (the apps link
+       `-lFSNode` from the framework folder, and gnustep-make names a Darwin framework's library without the
+       `lib` prefix);
+     - `pl2link` (applications' `.desktop` files) is `plmerge-host` too, for the same reason as `plmerge`;
+     - `xwait` (`userland/src/xwait.c`) compares the bytes of `WM_NAME`/`_NET_WM_NAME`: GNUstep sets the title as
+       `UTF8_STRING`, which `XFetchName` does not return;
+     - the X root travels between workflows as a tar: an artifact's zip turned every library symlink into a copy
+       (89 MiB), and the RAM disk (291 MiB) outgrew the loader's 256 MiB payload window, so RAM-disk boots stopped
+       in the loader's segment copy.
+   - CI checks the `xwait: window "File Viewer" at X Y WxH` line and `check-xpi.py --window X,Y,W,H`: the
+     rectangle is in the free area and drawn (neither background nor gstest's green). GNUstep's main menus sit
+     at the top left, over two of the earlier probes, which moved out of their way.
 4. **Docs.** README, `docs/hardware-boot-plan.md` phase 3.
 
 ## Risks
