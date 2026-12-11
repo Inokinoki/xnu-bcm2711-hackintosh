@@ -175,7 +175,7 @@ dirty rectangles into the framebuffer and XTEST to inject input.
    - CI checks the `xwait: window "File Viewer" at X Y WxH` line and `check-xpi.py --window X,Y,W,H`: the
      rectangle is in the free area and drawn (neither background nor gstest's green). GNUstep's main menus sit
      at the top left, over two of the earlier probes, which moved out of their way.
-4. **Docs.** README, `docs/hardware-boot-plan.md` phase 3.
+4. **Docs: done.** README (status and how to boot it) and `docs/hardware-boot-plan.md` phase 3.
 
 ## Risks
 

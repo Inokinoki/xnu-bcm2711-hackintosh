@@ -53,6 +53,13 @@ Fork point: upstream `rootfs-ramdisk` (xnu-8796.141.3, HFS+ RAM disk root, SD ro
   maps the framebuffer, draws bars/gradient/marker and moves a pointer from serial-mouse reports on the PL011. CI
   checks a screendump pixel by pixel (`tools/check-fbtest.py`). The pointer queue (IOSharedDataQueue) does not share
   memory with a 16K-page task here, so events are read with an external method instead.
+- **X11, Window Maker and GNUstep: work on QEMU** (boot-arg `x11=1`, plan and details in
+  [docs/x11-gnustep-plan.md](docs/x11-gnustep-plan.md)). Xpi, a patched xorg-server 21.1.15 Xvfb, draws on the
+  IOKit framebuffer and takes the serial pointer; Window Maker 0.96.0 manages it; GNUstep (libobjc2 2.3, base
+  1.30.0, gui 0.31.1, back 0.31.0 with cairo) runs a test window (`gstest`) and GWorkspace 1.1.0 with its File
+  Viewer. Everything is plain arm64 for the Cortex-A72, built by workflow `userland-x11` into `/usr/X11` and
+  `/usr/GNUstep`; the SD boot checks the screendump (`tools/check-xpi.py`: background, Dock, windows, cursor).
+  Apple's own window system is out of reach (arm64e, its GPU and display kexts).
 - **dyld shared cache: used by every process.** `dyld-cache` builds Apple's cache builder; `userland-boot` builds a
   cache for its own root (`tools/mkdsc.sh`, 37 dylibs), dyld maps it and the `shared_region ... check_np` errors are
   gone (CI asserts it). Patch 0050 skips the trust cache query, whose lock is never initialized on this kernel.
@@ -78,6 +85,8 @@ upstream xnu sources still match, the patches change what it means.
 MEM=2G tools/pi4-qemu-boot.sh KERNEL 60                  # runs: qemu-system-aarch64 -machine raspi4b -cpu cortex-a72 -m 2G ...
 RAMDISK=root.img MEM=2G tools/pi4-qemu-boot.sh KERNEL    # HFS+ root: mkdir -p root/sbin root/dev; tools/mkpi-init.sh root/sbin/launchd; tools/mkhfsroot.py root root.img
 SDIMG=sd.img tools/pi4-qemu-boot.sh KERNEL               # rd=sdroot0
+# X11 + GNUstep (root with the userland-x11 tar unpacked into it), screendump when /etc/rc is done:
+EXTRA_BOOTARGS=x11=1 MOUSE=1 SHOT=x11.ppm SHOT_WHEN="rc: done" SHOT_AFTER=1750 SDIMG=sd.img tools/pi4-qemu-boot.sh KERNEL 1800
 # validate the loader without a kernel build:
 MEM=2G CC="clang --target=aarch64-linux-gnu" OBJCOPY=llvm-objcopy tools/pi4-selftest.sh
 ```

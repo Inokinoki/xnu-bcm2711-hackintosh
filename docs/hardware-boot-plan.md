@@ -78,6 +78,11 @@ Done when the serial console shows the same `rc:` and `semtest:` lines as the CI
   firmware's framebuffer address and pixel order are assumptions.
 - **IOKit framebuffer and serial pointer:** done on QEMU (patches 0048, 0049, `fbtest`); on hardware the PL011 pins
   are the console's, so a serial mouse needs another pin assignment until USB exists.
+- **X11 and GNUstep:** done on QEMU ([x11-gnustep-plan.md](x11-gnustep-plan.md)): Xpi on the IOKit framebuffer,
+  Window Maker, GNUstep apps (`gstest`, GWorkspace) with boot-arg `x11=1`. On hardware it inherits the framebuffer
+  assumptions above and needs a pointer (serial mouse on other pins, or USB); keyboard input is the console tty.
+  Under QEMU in CI, gstest's window appears about 20 s after it starts and GWorkspace's viewer about 15 s after
+  that; speed on the Pi is unknown.
 - **dyld shared cache:** done (`tools/mkdsc.sh`); a card image should ship the cache at
   `/System/Library/dyld/dyld_shared_cache_arm64`.
 - **Peripheral interrupts:** confirm the system timer shows 5/5 from hardware, then make the UART interrupt-driven.
