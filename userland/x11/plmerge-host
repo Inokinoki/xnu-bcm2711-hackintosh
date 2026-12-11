@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""A stand-in for GNUstep's plmerge that runs on the macOS build runner (userland/x11/build-gnustep.sh).
+"""Stand-ins for GNUstep's plmerge and pl2link that run on the macOS build runner (userland/x11/build-gnustep.sh).
 
   plmerge DESTINATION INPUT...
+  pl2link INFO.plist [DESKTOP-FILE]      (when run under the name pl2link)
 
 Merges the top-level dictionaries of the INPUT property lists into DESTINATION (later keys win) and writes it as
 an OpenStep (text) property list, as gnustep-make expects for a bundle's Info-gnustep.plist. Our plmerge is built
 for the Pi's root: on the runner, where Apple's Objective-C runtime is loaded next to libobjc2, it crashes before
 main. Inputs may be OpenStep text (parsed here), XML or binary plists; a file that does not parse is an error.
+pl2link writes an application's freedesktop .desktop entry (Name, Comment, Categories, Exec) from its Info plist,
+for the System domain (/usr/GNUstep/System/Applications), as base's pl2link does; ours crashes there too.
 """
+import os
 import plistlib
 import sys
 
@@ -134,7 +138,34 @@ def write(value, indent=''):
     return quote(str(value))
 
 
+def pl2link():
+    if len(sys.argv) < 2:
+        sys.stderr.write('usage: pl2link INFO.plist [DESKTOP-FILE]\n')
+        sys.exit(2)
+    info = load(sys.argv[1])
+    name = info.get('ApplicationName') or info.get('NSExecutable')
+    if not name:
+        sys.stderr.write('pl2link: %s has no ApplicationName or NSExecutable\n' % sys.argv[1])
+        sys.exit(1)
+    dest = sys.argv[2] if len(sys.argv) > 2 else name + '.desktop'
+    app = '/usr/GNUstep/System/Applications/%s.app' % name
+    lines = ['[Desktop Entry]', 'Type=Application']
+    cats = info.get('FreeDesktopCategories')
+    lines.append('Categories=%s;' % (';'.join(cats) if isinstance(cats, list) and cats else 'X-GNUstep'))
+    lines += ['Name=%s' % name, 'StartupWMClass=%s' % name]
+    if info.get('ApplicationDescription'):
+        lines.append('Comment=%s' % info['ApplicationDescription'])
+    if info.get('NSIcon'):
+        lines.append('Icon=%s/Resources/%s' % (app, info['NSIcon']))
+    lines.append('Exec=openapp %s' % name)
+    with open(dest, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
 def main():
+    if os.path.basename(sys.argv[0]) == 'pl2link':
+        pl2link()
+        return
     if len(sys.argv) < 3:
         sys.stderr.write('usage: plmerge DESTINATION INPUT...\n')
         sys.exit(2)

@@ -144,11 +144,13 @@ grep -E "^#define (HAVE_LOAD_METHOD|GS_FAKE_MAIN|HAVE_POLL_F|USE_LIBFFI|HAVE_FFI
 make -C "$WORK/src/gnustep-base-1.30.0" -j"$NCPU"
 make -C "$WORK/src/gnustep-base-1.30.0" install >/dev/null
 
-# gnustep-make runs plmerge for bundles' Info-gnustep.plist (gnustep-back's). Ours is built for the Pi: on the
-# runner, with Apple's Objective-C runtime loaded next to libobjc2, it crashes before main. A host stand-in
-# (userland/x11/plmerge-host) comes first in PATH instead
+# gnustep-make runs plmerge for bundles' Info-gnustep.plist (gnustep-back's) and pl2link for applications' .desktop
+# files. Ours is built for the Pi: on the
+# runner, with Apple's Objective-C runtime loaded next to libobjc2, it crashes before main. Host stand-ins
+# (userland/x11/plmerge-host) come first in PATH instead
 mkdir -p "$WORK/hostbin"
 ln -sf "$HERE/x11/plmerge-host" "$WORK/hostbin/plmerge"
+ln -sf "$HERE/x11/plmerge-host" "$WORK/hostbin/pl2link"
 export PATH="$WORK/hostbin:$PATH"
 
 # gnustep-gui: TIFF only (libtiff from build-x11.sh); no JPEG, PNG, GIF, ImageMagick, ICU, aspell, sound,
