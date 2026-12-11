@@ -184,8 +184,18 @@ make -C "$WORK/src/gnustep-back-0.31.0" install >/dev/null
 # GWorkspace, the workspace manager: file viewer, desktop, inspector, recycler and their tools (ddbd, fswatcher
 # by polling: no inotify on Darwin). No GWMetadata (it needs sqlite). Its Inspector looks for PDFKit only in the
 # GNUstep header folders, so there is no PDF viewer either
+# Its subprojects link each other's frameworks as -lFSNode with -L../FSNode/FSNode.framework, the layout of other
+# systems; on Darwin the framework's library is FSNode.framework/Versions/Current/FSNode. So the subprojects are
+# built in order, each framework getting a libNAME.dylib link in its folder, then installed
 at gworkspace-1.1.0 $CROSS
-make -C "$WORK/src/gworkspace-1.1.0" -j"$NCPU"
+for sub in FSNode DBKit Tools Inspector Operation Recycler GWorkspace; do
+	make -C "$WORK/src/gworkspace-1.1.0/$sub" -j"$NCPU"
+	for fw in "$WORK/src/gworkspace-1.1.0/$sub"/*.framework; do
+		[ -d "$fw" ] || continue
+		n=$(basename "$fw" .framework)
+		ln -sf "Versions/Current/$n" "$fw/lib$n.dylib"
+	done
+done
 make -C "$WORK/src/gworkspace-1.1.0" install >/dev/null
 
 # gstest (userland/src/gstest.m)
