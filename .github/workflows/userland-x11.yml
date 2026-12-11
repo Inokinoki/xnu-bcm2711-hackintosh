@@ -110,9 +110,14 @@ jobs:
       - name: Gate (plain arm64, dependencies in our root)
         run: tools/check-arm64-plain.sh build/x11/root
 
+      # as a tar: an artifact's zip keeps neither symlinks (each library link became a full copy, 89 MiB more, and the
+      # RAM disk outgrew the loader's 256 MiB payload window) nor file modes
+      - name: Pack the root
+        run: COPYFILE_DISABLE=1 tar -C build/x11/root -cf build/x11/x11-root.tar .
+
       - uses: actions/upload-artifact@v4
         with:
           name: userland-x11-root
-          path: build/x11/root/
+          path: build/x11/x11-root.tar
           if-no-files-found: error
           retention-days: 14

@@ -68,8 +68,14 @@ jobs:
           [ -n "$id" ] && [ "$id" != null ] || { echo "no successful userland-x11 run yet"; exit 0; }
           echo "X11/GNUstep root from run $id"
           gh run download "$id" -n userland-x11-root -D build/x11root
-          rsync -a build/x11root/ build/root/
-          find build/root/usr/GNUstep/bin build/root/usr/X11/bin -type f -exec chmod 755 {} + 2>/dev/null || true
+          if [ -f build/x11root/x11-root.tar ]; then
+            # a tar keeps the root's symlinks and modes (userland-x11.yml)
+            tar -C build/root -xf build/x11root/x11-root.tar
+          else
+            rsync -a build/x11root/ build/root/
+            find build/root/usr/GNUstep/bin build/root/usr/X11/bin -type f -exec chmod 755 {} + 2>/dev/null || true
+          fi
+          du -sh build/root
           ls -lR build/root/usr/GNUstep | head -40
 
       - name: dyld shared cache for the root
