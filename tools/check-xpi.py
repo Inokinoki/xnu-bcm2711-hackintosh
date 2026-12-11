@@ -17,7 +17,8 @@ bar above it.
 With --window (GWorkspace's file viewer, its content as xwait reports it): the rectangle lies in the screen's
 free upper right (clear of the centre, the pointer's end point, the Dock and the probes) and is drawn: at least
 90% of its pixels are neither the background nor gstest's green.
-The Clip (top left) and the bottom left corner (application icons) are not probed. Exits 1 and prints the
+The Clip (top left), GNUstep's main menus below it (x < 123, y < 281, over the orange window's top left corner)
+and the bottom left corner (application icons) are not probed. Exits 1 and prints the
 mismatches; a swapped red and blue channel is reported as such.
 """
 import sys
@@ -37,8 +38,8 @@ def main():
     root, orange = (80, 80, 117), (255, 128, 0)
     exact = {
         (200, 20): root, (w - 200, 20): root, (40, 600): root, (w - 20, h - 20): root, (600, 650): root,
-        (99, 150): root, (400, 150): root,                        # just outside the window's left and right edges
-        (100, 100): orange, (399, 299): orange, (250, 200): orange,
+        (99, 290): root, (400, 150): root,                        # just outside the window's left and right edges
+        (100, 299): orange, (123, 100): orange, (399, 299): orange, (250, 200): orange,
     }
     # Dock tile gradient: light at the top left, dark at the bottom right (within a few levels of wraster's)
     near = {(w - 59, 5): (158, 158, 174), (w - 59, 25): (150, 153, 168), (w - 6, 58): (87, 91, 103)}

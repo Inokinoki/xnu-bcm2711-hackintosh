@@ -9,6 +9,7 @@
  * opened /dev/console as well as stdout, for the boot test (docs/x11-gnustep-plan.md, phase 3).
  */
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -42,7 +43,32 @@ say(const char *fmt, ...)
 	}
 }
 
-/* a mapped window under W whose WM_NAME contains TEXT; its name in *NAME (XFree it) */
+/*
+ * W's WM_NAME or _NET_WM_NAME if it contains TEXT (XFree it), else NULL. The property's bytes are compared as they
+ * are: XFetchName returns nothing unless WM_NAME is of type STRING, and GNUstep sets it as UTF8_STRING (or
+ * COMPOUND_TEXT); for an ASCII TEXT the bytes match in all of these.
+ */
+static char *
+title(Display *dpy, Window w, const char *text)
+{
+	Atom props[2] = { XA_WM_NAME, XInternAtom(dpy, "_NET_WM_NAME", False) }, type;
+	unsigned long n, after;
+	unsigned char *v;
+	int i, format;
+
+	for (i = 0; i < 2; i++) {
+		v = NULL;
+		if (XGetWindowProperty(dpy, w, props[i], 0, 1024, False, AnyPropertyType, &type, &format, &n, &after,
+		    &v) == Success && v != NULL) {
+			if (format == 8 && strstr((char *)v, text) != NULL)
+				return (char *)v;	/* Xlib NUL-terminates property data */
+			XFree(v);
+		}
+	}
+	return NULL;
+}
+
+/* a mapped window under W whose WM_NAME or _NET_WM_NAME contains TEXT; its name in *NAME (XFree it) */
 static Window
 find(Display *dpy, Window w, const char *text, char **name)
 {
@@ -53,12 +79,9 @@ find(Display *dpy, Window w, const char *text, char **name)
 
 	if (!XGetWindowAttributes(dpy, w, &wa) || wa.map_state != IsViewable)
 		return None;
-	if (XFetchName(dpy, w, &s) && s != NULL) {
-		if (strstr(s, text) != NULL) {
-			*name = s;
-			return w;
-		}
-		XFree(s);
+	if ((s = title(dpy, w, text)) != NULL) {
+		*name = s;
+		return w;
 	}
 	if (!XQueryTree(dpy, w, &root, &parent, &kids, &n))
 		return None;
