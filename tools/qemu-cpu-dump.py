@@ -5,7 +5,9 @@
 
 For each CPU: PC, LR, SP, exception level and DAIF, and a frame-pointer backtrace
 (x29 chain), symbolized with the kernel's Mach-O symbol table (tools/macho_sym.py).
-WORDS are extra kernel symbols (or symbol+offset) whose 64-bit value is printed.
+WORDS are extra kernel symbols (or symbol+offset) whose 64-bit value is printed;
+the word cpu_signal prints each CPU's cpu_data->cpu_signal (bit 31 = SIGPdisabled:
+that CPU takes no IPIs and never idles in WFI).
 No gdb needed (Homebrew's QEMU on the macOS runners has none to pair with).
 For a hung boot: pi4-qemu-boot.sh runs this when the console stops (HANG_SECS).
 """
@@ -94,6 +96,16 @@ def main():
     if len(sys.argv) > 3:
         mon.cmd('cpu 0')
         for w in sys.argv[3:]:
+            if w == 'cpu_signal':
+                # CpuDataEntries[i] = {cpu_data_paddr, cpu_data_vaddr}; cpu_signal is at 0x48
+                ents = names.get('_CpuDataEntries')
+                for i in range(ncpu if ents is not None else 0):
+                    cd = q(ents + 16 * i + 8)
+                    v = q(cd + 0x48) if cd else None
+                    print('cpu_signal[%d] = %s' % (i, '%#x' % (v & 0xffffffff) if v is not None else '?'))
+                if ents is None:
+                    print('cpu_signal: no CpuDataEntries symbol')
+                continue
             base, _, off = w.partition('+')
             a = names.get(base) or names.get('_' + base)
             if a is None:

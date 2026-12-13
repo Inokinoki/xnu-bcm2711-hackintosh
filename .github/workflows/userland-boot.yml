@@ -65,14 +65,16 @@ jobs:
           for i in $(seq 1 "${{ inputs.smp_stress }}"); do
             out=$PWD/build/stress/$i
             # no root on the card: the boot waits for one after the CPUs are up; 150 s covers bring-up on the runner
-            SDIMG=build/sd.img HANG_SECS=60 STOP_WHEN="CPUs running, initialization complete" CC=aarch64-elf-gcc OUT=$out tools/pi4-qemu-boot.sh "$kernel" 150 > "$out.txt" 2>&1 || true
-            if grep -aq "BCM2837 CPU: 4 of 4 CPUs running" "$out/uart1.log"; then
-              ok=$((ok + 1)); echo "boot $i: 4 of 4 CPUs"
+            SDIMG=build/sd.img HANG_SECS=60 STOP_WHEN="CPUs running, initialization complete" STOP_DUMP=5 CC=aarch64-elf-gcc OUT=$out tools/pi4-qemu-boot.sh "$kernel" 150 > "$out.txt" 2>&1 || true
+            # every CPU took its first IPI (SIGPdisabled, bit 31 of cpu_signal, cleared): IPIs, xcalls and WFI idle work
+            if grep -aq "BCM2837 CPU: 4 of 4 CPUs running" "$out/uart1.log" &&
+               [ "$(grep -c '^cpu_signal\[[0-3]\] = 0x[0-7]\?[0-9a-f]\{0,7\}$' "$out/stop.txt" 2>/dev/null)" -eq 4 ]; then
+              ok=$((ok + 1)); echo "boot $i: 4 of 4 CPUs, $(grep '^cpu_signal' "$out/stop.txt" | tr '\n' ' ')"
             else
               hung=$((hung + 1)); echo "::warning::boot $i: no complete SMP bring-up"
               grep -a "BCM2837 CPU\|panic" "$out/uart1.log" | tail -5 || true
               tail -c 600 "$out/uart1.log" || true; echo
-              cat "$out.txt" || true
+              cat "$out.txt" "$out/stop.txt" || true
             fi
           done
           echo "SMP bring-up: $ok complete, $hung not"
@@ -85,6 +87,7 @@ jobs:
             build/stress/*.txt
             build/stress/*/uart1.log
             build/stress/*/hang-*.txt
+            build/stress/*/stop.txt
           if-no-files-found: warn
           retention-days: 14
 
@@ -253,6 +256,7 @@ jobs:
           path: |
             build/qemu/uart1.log
             build/qemu/el0-exceptions.log
+            build/qemu/booted.txt
             build/qemu-sd/uart1.log
             build/qemu-sdpart/uart1.log
             build/screen.ppm
@@ -266,6 +270,9 @@ jobs:
           # SMP (cpus=4, the default): the three secondary cores are released from the loader's holding pen
           grep -q "BCM2837 CPU: 4 of 4 CPUs running" build/qemu/uart1.log
           grep -q "hw.activecpu: 4" build/qemu/uart1.log
+          # each CPU has taken an IPI (no SIGPdisabled, bit 31, in cpu_data->cpu_signal): IPIs, xcalls and WFI idle work
+          grep "^cpu_signal" build/qemu/booted.txt || true
+          [ "$(grep -c '^cpu_signal\[[0-3]\] = 0x[0-7]\?[0-9a-f]\{0,7\}$' build/qemu/booted.txt)" -eq 4 ]
           grep -q "rc: sort ok" build/qemu/uart1.log
           grep -q "rc: grep ok" build/qemu/uart1.log
           grep -q "rc: dev null ok" build/qemu/uart1.log

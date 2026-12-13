@@ -114,14 +114,18 @@ fi
 # HANG_SECS (default 240, 0 = off): when the console log has not grown for that long, dump every vCPU's PC and
 # frame-pointer backtrace through the monitor (tools/qemu-cpu-dump.py) into OUT/hang-N.txt and stdout; again after
 # each further stall. HANG_WORDS: kernel symbols whose 64-bit values go into the dump too. The watch ends when the
-# log matches HANG_UNTIL (default USERLAND-SELFTEST-OK: after /etc/rc a booted system sits quietly at its prompt).
+# log matches HANG_UNTIL (default USERLAND-SELFTEST-OK: after /etc/rc a booted system sits quietly at its prompt);
+# then one more dump, with each CPU's cpu_signal, goes into OUT/booted.txt.
 rm -f "$OUT"/hang-*.txt
 if [ "${HANG_SECS:-240}" -gt 0 ]; then
     (
         n=0; last=-1; quiet=0
         while sleep 5; do
             [ -S "$OUT/mon.sock" ] || continue
-            ! grep -aq -- "${HANG_UNTIL:-USERLAND-SELFTEST-OK}" "$OUT/uart1.log" 2>/dev/null || break
+            if grep -aq -- "${HANG_UNTIL:-USERLAND-SELFTEST-OK}" "$OUT/uart1.log" 2>/dev/null; then
+                python3 "$HERE/tools/qemu-cpu-dump.py" "$OUT/mon.sock" "$KERNEL" cpu_signal ${HANG_WORDS:-} > "$OUT/booted.txt" 2>&1 || true
+                break
+            fi
             size=$(wc -c < "$OUT/uart1.log" 2>/dev/null || echo 0)
             if [ "$size" != "$last" ]; then last=$size; quiet=0; continue; fi
             quiet=$((quiet + 5))
@@ -135,9 +139,14 @@ if [ "${HANG_SECS:-240}" -gt 0 ]; then
     WATCH=$!
 fi
 # STOP_WHEN=pattern: quit QEMU (through the monitor) as soon as the console log has a line matching it.
+# STOP_DUMP=N: wait N seconds first, then dump the vCPUs and each CPU's cpu_signal into OUT/stop.txt.
 if [ -n "${STOP_WHEN:-}" ]; then
     (
         until grep -aq -- "$STOP_WHEN" "$OUT/uart1.log" 2>/dev/null; do sleep 1; done
+        if [ -n "${STOP_DUMP:-}" ]; then
+            sleep "$STOP_DUMP"
+            python3 "$HERE/tools/qemu-cpu-dump.py" "$OUT/mon.sock" "$KERNEL" cpu_signal ${HANG_WORDS:-} > "$OUT/stop.txt" 2>&1 || true
+        fi
         python3 - "$OUT/mon.sock" <<'PY' || true
 import socket, sys, time
 c = socket.socket(socket.AF_UNIX)
