@@ -1,0 +1,88 @@
+diff --git a/iokit/Kernel/arm/BCM2711GIC.cpp b/iokit/Kernel/arm/BCM2711GIC.cpp
+index 2a09dda..cda40ff 100644
+--- a/iokit/Kernel/arm/BCM2711GIC.cpp
++++ b/iokit/Kernel/arm/BCM2711GIC.cpp
+@@ -13,6 +13,8 @@
+  * bcm2711_gic_cpu_init() once, which sets up its banked SGI/PPI state and CPU
+  * interface and installs this driver as its IRQ handler.
+  *
++ * IPIs sent before start() has finished are held back and sent at its end.
++ *
+  * Start-up runs a self-test: SGI 1 sent to the boot CPU must come back through
+  * the IRQ path and the registered vector.
+  *
+@@ -120,11 +122,35 @@ bcm2711_gic_cpu_init(void)
+ 	}
+ }
+ 
++/*
++ * An IPI asked for before the driver has started (the boot CPU's own initCPU() can run
++ * first) is remembered here, one bit per CPU interface, and sent once start() is done.
++ * Whoever empties the mask sends them, so each is sent exactly once.
++ */
++static volatile uint32_t gBCM2711DeferredIPIs;
++
++static void
++bcm2711_gic_send_deferred_ipis(void)
++{
++	uint32_t pending = __atomic_exchange_n(&gBCM2711DeferredIPIs, 0, __ATOMIC_ACQ_REL);
++
++	for (uint32_t i = 0; i < 8; i++) {
++		if (pending & (1u << i)) {
++			gBCM2711GIC->sendIPI(i);
++		}
++	}
++}
++
+ extern "C" void
+ bcm2711_gic_send_ipi(uint32_t cpu_interface)
+ {
+-	if (gBCM2711GIC != NULL) {
++	if (__atomic_load_n(&gBCM2711GIC, __ATOMIC_ACQUIRE) != NULL) {
+ 		gBCM2711GIC->sendIPI(cpu_interface);
++		return;
++	}
++	__atomic_fetch_or(&gBCM2711DeferredIPIs, 1u << (cpu_interface & 7), __ATOMIC_ACQ_REL);
++	if (__atomic_load_n(&gBCM2711GIC, __ATOMIC_ACQUIRE) != NULL) {
++		bcm2711_gic_send_deferred_ipis();   /* start() finished meanwhile and may have missed it */
+ 	}
+ }
+ 
+@@ -275,8 +301,8 @@ BCM2711GIC::start(IOService *provider)
+ 
+ 	IOLog("BCM2711 GIC: %u interrupt lines, dist %p, cpu interface %p\n", numVectors, (void *)dist, (void *)cpuif);
+ 	IOLog("BCM2711 GIC: IRQ self-test (SGI 1) %s\n", selfTest() ? "OK" : "FAILED");
+-	OSMemoryBarrier();
+-	gBCM2711GIC = this;
++	__atomic_store_n(&gBCM2711GIC, this, __ATOMIC_SEQ_CST);
++	bcm2711_gic_send_deferred_ipis();
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/arm/BCM2837CPU.cpp b/iokit/Kernel/arm/BCM2837CPU.cpp
+index 2c098ef..bf24cbe 100644
+--- a/iokit/Kernel/arm/BCM2837CPU.cpp
++++ b/iokit/Kernel/arm/BCM2837CPU.cpp
+@@ -10,6 +10,7 @@
+  * initCPU() sets up its banked GIC-400 state and IRQ handler (BCM2711GIC).
+  *
+  * IPIs are GIC SGI 0, sent to the target's CPU interface (= MPIDR Aff0 = ADT "reg").
++ * Every core sends itself one in initCPU(), which clears xnu's SIGPdisabled for it.
+  * No CPU suspend, halt or quiesce.
+  */
+ #include <pexpert/arm64/board_config.h>
+@@ -188,6 +189,14 @@ BCM2837CPU::initCPU(bool boot)
+ 		/* first instructions of a secondary core with interrupts off: its banked GIC state */
+ 		bcm2711_gic_cpu_init();
+ 	}
++	/*
++	 * xnu starts every cpu_data with SIGPdisabled in cpu_signal: cpu_signal() to this
++	 * core fails (no IPIs, xcalls or AST checks) and cpu_idle() never WFIs until the
++	 * core takes its first IPI. It expects this self-IPI (see processor_offline());
++	 * it arrives once interrupts are enabled. On the boot CPU the GIC driver may not
++	 * have started yet: then it is sent when it has.
++	 */
++	bcm2711_gic_send_ipi(physId);
+ 	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
+ 	setCPUState(kIOCPUStateRunning);
+ }
