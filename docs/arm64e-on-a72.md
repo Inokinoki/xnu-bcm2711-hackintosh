@@ -48,9 +48,27 @@ one exception for every such instruction executed, including every authenticated
 - runs a program with PAC returns and contended LSE atomics on 4 threads on `-cpu cortex-a72`, where it dies of SIGILL
   without the emulation.
 
+`tools/pi-arm64e.S` is a static PID 1 that checks the same in the kernel, with page faults, copy-on-write, two processes
+on shared memory, bad and misaligned addresses, and an instruction that must stay illegal:
+
+```
+SRC=pi-arm64e.S ARM64E=1 tools/mkpi-init.sh root/sbin/launchd       # without ARM64E=1: marked as plain arm64
+mkdir -p root/dev && tools/mkhfsroot.py root root.img               # mockfs panics on this image, use HFS+
+RAMDISK=root.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 60
+```
+
+Result with the kernel of CI run 51456246513 on QEMU `raspi4b`, 4 CPUs:
+
+| PID 1 marked | `a72_arm64e=1` | default |
+|---|---|---|
+| arm64 | `ARM64E PASS` | killed by SIGILL |
+| arm64e | `ARM64E PASS` | exec fails, errno 86 |
+
+QEMU's Cortex-A72 has AES, PMULL, SHA-1 and SHA-256, unlike the BCM2711: those were only checked by `run.sh`.
+
 ## Not done
 
-1. Build the kernel with the patch (CI), boot it, and run an arm64e test program. **So far nothing of this has run in the kernel.**
+1. Real hardware, and one of Apple's own binaries.
 2. dyld: accept arm64e images, and apply their authenticated fixups as plain pointers. The kernel's own page-in fixups
    (`vm_dyld_pager.c`) only know the arm64e formats with `HAS_APPLE_PAC`.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.

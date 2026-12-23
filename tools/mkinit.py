@@ -16,7 +16,7 @@ out here directly:
 A DEVELOPMENT kernel accepts static arm64 executables; mach_loader still
 requires a code signature when code-signing enforcement is on.
 """
-import hashlib, struct, sys
+import hashlib, os, struct, sys
 
 MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE, MH_NOUNDEFS = 0xfeedfacf, 0x0100000c, 2, 1
 LC_SEGMENT_64, LC_SYMTAB, LC_UNIXTHREAD, LC_CODE_SIGNATURE = 0x19, 0x2, 0x5, 0x1d
@@ -27,6 +27,8 @@ BASE, SEG = 0x100000000, 0x4000		# arm64 user segments are 16K aligned
 CODE_OFF = 0x400			# after the load commands
 CS_PAGE_SHIFT = 12
 IDENT = b'org.sweet.init\0'
+# ARM64E=1: mark it arm64e, pointer authentication ABI version 0
+CPU_SUBTYPE = 0x80000002 if os.environ.get('ARM64E') == '1' else 0
 
 
 def text_of(obj):
@@ -123,7 +125,7 @@ def build(obj, entitlements=None):
         struct.pack('<4I', LC_CODE_SIGNATURE, 16, SEG, sig_size),
     ]
     lc = b''.join(cmds)
-    header = struct.pack('<8I', MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, len(cmds), len(lc),
+    header = struct.pack('<8I', MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE, MH_EXECUTE, len(cmds), len(lc),
                          MH_NOUNDEFS, 0)
     assert 32 + len(lc) <= CODE_OFF
     image = bytearray(SEG)
