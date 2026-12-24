@@ -44,7 +44,7 @@ def parse_macho(buf):
     return dict(cputype=cputype, segs=segs, entry=entry)
 
 
-def build(kernel_path, cmdline, ramdisk_path=None):
+def build(kernel_path, cmdline, ramdisk_path=None, sip0=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     segs = [s for s in m['segs'] if s['vmsize']]
@@ -71,7 +71,7 @@ def build(kernel_path, cmdline, ramdisk_path=None):
         pieces.append((rd_va, rd_size, image))
         ramdisk = (rd_va - VIRT_BASE + PHYS_BASE, rd_size)
 
-    adt_blob = pi_adt.build(PHYS_BASE, MEM_SIZE, cmdline, ramdisk)
+    adt_blob = pi_adt.build(PHYS_BASE, MEM_SIZE, cmdline, ramdisk, sip0)
 
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
@@ -106,9 +106,10 @@ if __name__ == '__main__':
     ap.add_argument('--mem-size', type=lambda x: int(x, 0), default=MEM_SIZE,
                     help='RAM given to the kernel from PHYS_BASE (must end below the payload)')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 wdt=-1 keepsyms=1 kt_fixed_zones=120 -noprogress')
+    ap.add_argument('--sip0', type=lambda x: int(x, 0), help='System Integrity Protection flags, 0x7f = off (default: on)')
     a = ap.parse_args()
     MEM_SIZE = a.mem_size
-    blob, info = build(a.kernel, a.cmdline, a.ramdisk)
+    blob, info = build(a.kernel, a.cmdline, a.ramdisk, a.sip0)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

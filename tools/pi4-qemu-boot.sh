@@ -60,6 +60,9 @@ fi
 # EXTRA_BOOTARGS is appended to the default boot-args (e.g. fbtest=1)
 [ -n "${CMDLINE:-}" ] && [ -n "${EXTRA_BOOTARGS:-}" ] && CMDLINE="$CMDLINE $EXTRA_BOOTARGS"
 [ -n "${CMDLINE:-}" ] && set -- "$@" --cmdline "$CMDLINE"
+# SIP0=0x7f: System Integrity Protection off, as `csrutil disable` does. Apple's launchd needs it here: with SIP on it
+# trusts only services from a sealed or Sandbox-protected system volume (docs/arm64e-on-a72.md)
+[ -n "${SIP0:-}" ] && set -- "$@" --sip0 "$SIP0"
 python3 "$HERE/tools/mkpi_payload.py" "$@"
 echo "$PAYLOAD_PA" > "$OUT/payload.pa"
 echo "$MEM" > "$OUT/payload.mem"

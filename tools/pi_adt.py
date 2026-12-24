@@ -49,11 +49,13 @@ def serialize(node):
     return bytes(out)
 
 
-def build(dram_base, dram_size, cmdline='', ramdisk=None):
+def build(dram_base, dram_size, cmdline='', ramdisk=None, sip0=None):
     """Return the ADT blob for a Pi 4 with RAM at [dram_base, dram_base + dram_size).
 
     ramdisk=(phys, size) adds /chosen/memory-map RAMDisk (two uintptr_t) for
     IOFindBSDRoot / the md driver (boot-arg rd=md0).
+    sip0=N sets the System Integrity Protection flags (bsd/sys/csr.h) where Apple's boot policy has them; 0x7f is what
+    `csrutil disable` sets. Without it csr_check() says SIP is on.
     """
     root = Node('device-tree')
     root.prop('name', 'device-tree')
@@ -67,6 +69,11 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None):
     chosen.prop('boot-args', cmdline)
     # 64 bytes, filled by the loader from the Pi's RNG before the kernel runs
     chosen.prop('random-seed', b'\x01' * 64)
+
+    if sip0 is not None:
+        asmb = chosen.child('asmb')
+        asmb.prop('name', 'asmb')
+        asmb.prop('lp-sip0', sip0)
 
     mmap = chosen.child('memory-map')
     mmap.prop('name', 'memory-map')
