@@ -116,19 +116,23 @@ tools/apfs/extract.py 096-62994-081.dmg cryptex cryptex.json '^(?!.*(x86_64|aot_
 tools/apfs/check_signatures.py cryptex/System/Library/dyld/dyld_shared_cache_arm64e*   # page hashes against Apple's signature
 tools/apfs/stage.py system system.json cryptex cryptex.json stage meta.json            # says what is left out and why
 tools/mkhfsroot.py stage mac.img --size 32G --journal --meta meta.json
-SDIMG=mac.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 1500
+SDIMG=mac.img SIP0=0x7f EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 1500
 ```
 
 With all 383 services enabled the restarts swamp the machine, so `stage.py` enables 20. From `launchd`'s log:
 
-| Service | Result |
-|---|---|
-| `powerd`, `securityd`, `fseventsd`, `KernelEventAgent`, `getty` | start, no exit logged in two boots |
-| `opendirectoryd` (exit 71), `distnoted` (exit 1) | both exit when `sandbox_init()` fails, seen in their code: there is no Sandbox policy in this kernel. **Patch 0060** (not built yet) says yes to entering a sandbox, without sandboxing anything. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
-| `logd` (exit 78, once a boot, then restarted) | not investigated |
-| `usbmuxd`, and the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache. The kernel passes `arm64e_abi` to dyld only when built with pointer authentication: fixed by **patch 0059** (CI run 51635351125): `perl` runs, no exits of `usbmuxd`, nor of `configd`, which had crashed with SIGSEGV |
-| `UserEventAgent` | "Error setting low space io policy": needs an entitlement, and the kernel's AMFI stub has none. Patch 0060 drops that one check with `a72_arm64e=1` |
-| `diskarbitrationd` (exit 70) | one of ten setup steps fails, the log does not say which |
+| Service | Problem | Fix |
+|---|---|---|
+| `usbmuxd`, `configd`, the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache: the kernel passes `arm64e_abi` to dyld only when built with pointer authentication | patch 0059, built and booted |
+| `opendirectoryd` (exit 71), `distnoted` (exit 1) | they quit when `sandbox_init()` fails, and there is no Sandbox policy | patch 0060 says yes to entering a sandbox. **Nothing is sandboxed** |
+| `UserEventAgent` | "Error setting low space io policy": needs an entitlement, the kernel's AMFI stub has none | patch 0060 drops that check with `a72_arm64e=1` |
+| `diskarbitrationd` (exit 70), `logd` (exit 78) | not found, gone with patch 0060 | |
+| `notifyd` (SIGTRAP at "Event publisher error") | the kernel has no `csrctl()`, so `launchd` takes System Integrity Protection to be on and refuses: "Non-system service tried to claim event stream" | patch 0061, and boot with `SIP0=0x7f` (what `csrutil disable` sets) |
+| `opendirectoryd` (SIGSYS) | its SystemCache module calls `identitysvc()`, not configured | patch 0062 |
+| `securityd` (SIGABRT, once) | not investigated | |
+
+0060 to 0062 are **not built yet**. 0060 and 0061 were tried by changing the 0059 kernel binary: all of the services above but the
+last two stay up and `login:` appears. `dscl` still fails, and nobody has logged in.
 
 `auearlyboot` cannot enter its sandbox (no Sandbox kext) and `launchctl list` dies of SIGPIPE; the boot goes on.
 
@@ -153,7 +157,7 @@ the card, use a 256 MiB image).
 ## Not done
 
 1. Real hardware.
-2. A Sandbox policy for `opendirectoryd`, so that somebody can log in, and more of the daemons.
+2. Build and boot 0060 to 0062, log in, then more of the daemons.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
 5. The macOS desktop needs much more than CPU instructions: WindowServer and a GPU driver, `launchd` and XPC, and
