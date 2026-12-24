@@ -87,20 +87,19 @@ SDIMG=sd.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 60
 
 | QEMU `raspi4b` | `ls -l /` | `echo`, `uname -a`, `zsh` (pipe, loop, floating point) |
 |---|---|---|
-| kernel of CI run 51456246513 | works | killed (status 0xa): `fixup_page(): unknown pointer_format 12` |
-| same, `map_with_linking_np` patched to return ENOTSUP | works | work |
+| CI run 51468988168 (patches 0055 and 0056) | works | work |
 | same, `a72_arm64e=0` | exec fails, errno 86 | exec fails, errno 86 |
+| CI run 51456246513 (0055 only) | works | killed (status 0xa): `fixup_page(): unknown pointer_format 12` |
 
 - The shared cache needed nothing: without pointer authentication `vm_shared_region_slide_page_v3()` already writes
   authenticated pointers as plain ones.
 - The kernel's page-in fixups knew the arm64e formats only with `HAS_APPLE_PAC`. **Patch 0056** enables them with unsigned
-  pointers. The second row is a stand-in that makes dyld apply the fixups itself; 0056 has only been syntax-checked, not
-  built or booted.
+  pointers.
 - Harmless messages: `not in trust cache`, and `nano zone abandoned due to inability to reserve vm space`.
 
 ## Not done
 
-1. Real hardware. A kernel with patch 0056.
+1. Real hardware.
 2. Apple's `launchd` and the daemons.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
