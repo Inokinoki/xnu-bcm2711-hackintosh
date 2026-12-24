@@ -1,0 +1,30 @@
+diff --git a/iokit/Kernel/arm/BCM2711GIC.cpp b/iokit/Kernel/arm/BCM2711GIC.cpp
+index 67662d0..2a09dda 100644
+--- a/iokit/Kernel/arm/BCM2711GIC.cpp
++++ b/iokit/Kernel/arm/BCM2711GIC.cpp
+@@ -15,6 +15,13 @@
+  *
+  * Start-up runs a self-test: SGI 1 sent to the boot CPU must come back through
+  * the IRQ path and the registered vector.
++ *
++ * The timer PPIs are never acknowledged on purpose, but GICC_IAR still hands them
++ * out: AckCtl is set and, at the same priority, the lowest ID wins, so a timer that
++ * becomes pending while an IRQ is being handled is what the next IAR read returns.
++ * handleInterrupt() then deactivates it and returns, leaving it pending (it is level
++ * triggered) for the FIQ; it must never disable it, or that CPU gets no timer
++ * interrupts again and every thread waiting on a timer sleeps forever.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -283,6 +290,11 @@ BCM2711GIC::handleInterrupt(void *refCon __unused, IOService *nub __unused, int
+ 		if (id >= GIC_SPURIOUS) {
+ 			break;
+ 		}
++		if (id < 32 && (GIC_TIMER_PPIS & (1u << id))) {
++			/* group 0, the FIQ's: put it back (still pending) and let sleh_fiq take it */
++			cw(GICC_EOIR, iar);
++			break;
++		}
+ 		if (id == GIC_IPI_SGI) {
+ 			cw(GICC_EOIR, iar);
+ 			if (gBCM2711IPIHandler != NULL) {

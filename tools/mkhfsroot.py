@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Build a small, read-only-style HFS+ root image from a directory, without mounting.
 
-  mkhfsroot.py DIR OUT.img [--size 8M] [--name BCM2711Root]
+  mkhfsroot.py DIR OUT.img [--size 8M] [--name BCM2711Root] [--journal]
 
-For bring-up and tests (a handful of directories and regular files, no
-symlinks, hard links, xattrs or journal). The catalog is a single leaf node, so
-the tree is limited to a few hundred entries. A real iOS root needs
-mkfs.hfsplus + mount + rsync as root (see the notes in README.md).
+For bring-up and tests: directories, regular files and symlinks with ASCII names;
+no hard links or xattrs. Everything is owned by root. --journal: a journal that the
+kernel initializes at the first mount (Apple's fsck needs one on a mounted root).
 Check the result with: fsck.hfsplus -n OUT.img
 """
 import argparse, os, shutil, struct, sys, time
 
 BLOCK = 4096
 NODE = 16384
+JOURNAL = 8 << 20
 EPOCH = 2082844800		# 1904 -> 1970
 
 
@@ -53,9 +53,9 @@ def folder_rec(cnid, valence, now):
             perms(0o40755) + bytes(16) + bytes(16) + u32(0) + u32(0))
 
 
-def file_rec(cnid, size, extents, now, mode):
+def file_rec(cnid, size, extents, now, mode, link=False):
     return (u16(2) + u16(2) + u32(0) + u32(cnid) + u32(now) * 4 + u32(0) +
-            perms(0o100000 | mode) + bytes(16) + bytes(16) + u32(0) + u32(0) +
+            perms((0o120000 if link else 0o100000) | mode) + (b'slnkrhap' if link else bytes(8)) + bytes(8) + bytes(16) + u32(0) + u32(0) +
             fork(size, extents) + fork(0, []))
 
 
@@ -87,15 +87,14 @@ def btree_header_node(node_size, depth, root, nleaf, first, last, total, free,
     return bytes(node)
 
 
-def leaf_node(node_size, records):
+def tree_node(node_size, records, height=1, flink=0, blink=0):
+    """A leaf (height 1) or index node."""
     node = bytearray(node_size)
-    node[:14] = u32(0) + u32(0) + bytes([0xff, 1]) + u16(len(records)) + u16(0)
+    node[:14] = u32(flink) + u32(blink) + bytes([0xff if height == 1 else 0, height]) + u16(len(records)) + u16(0)
     off = 14
     offs = []
     for r in records:
-        if len(r) & 1:
-            r += b'\0'
-        assert off + len(r) + 2 * (len(records) + 1) <= node_size, 'catalog does not fit one node'
+        assert off + len(r) + 2 * (len(records) + 1) <= node_size
         node[off:off + len(r)] = r
         offs.append(off)
         off += len(r)
@@ -105,11 +104,51 @@ def leaf_node(node_size, records):
     return bytes(node)
 
 
-def build(root_dir, size, volname, out):
+def btree_nodes(node_size, records):
+    """Nodes 1.. of a B-tree with the sorted (key, data) records: (nodes, depth, root, last leaf)."""
+    nodes, depth, first = [], 0, 1
+    level = [k + d + bytes(len(k + d) & 1) for k, d in records]
+    keys = [k for k, _ in records]
+    while True:
+        depth += 1
+        groups, room = [[]], node_size - 14 - 2
+        for i, r in enumerate(level):
+            if len(r) + 2 > room:
+                groups.append([])
+                room = node_size - 14 - 2
+            groups[-1].append(i)
+            room -= len(r) + 2
+        for n, g in enumerate(groups):
+            nodes.append(tree_node(node_size, [level[i] for i in g], depth,
+                                   first + n + 1 if n + 1 < len(groups) else 0, first + n - 1 if n else 0))
+        if depth == 1:
+            last_leaf = len(groups)
+        if len(groups) == 1:
+            return nodes, depth, first, last_leaf
+        keys = [keys[g[0]] for g in groups]
+        level = [k + u32(first + n) for n, k in enumerate(keys)]
+        first += len(groups)
+
+
+def catalog(entries, files, children, root_dir, volname, now):
+    """The sorted (key, data) records."""
+    recs = [((1, volname), folder_rec(2, children[root_dir], now)), ((2, ''), thread_rec(3, 1, volname))]
+    for cnid, parent, name, is_dir, length, mode, path in entries:
+        if is_dir:
+            body = folder_rec(cnid, children[path], now)
+        else:
+            body = file_rec(cnid, length, [files[cnid]], now, mode, os.path.islink(path))
+        recs.append(((parent, name), body))
+        recs.append(((cnid, ''), thread_rec(3 if is_dir else 4, parent, name)))
+    recs.sort(key=lambda r: sort_key(*r[0]))
+    return [(cat_key(*k), d) for k, d in recs]
+
+
+def build(root_dir, size, volname, out, journal=False):
     """Write the image to the file object out. File data is copied in pieces, the rest of the image stays sparse."""
     now = int(time.time()) + EPOCH
     total_blocks = size // BLOCK
-    entries = []		# (cnid, parent, name, is_dir, length|None, mode, path)
+    entries = []		# (cnid, parent, name, is_dir, length|None, mode, path|bytes)
     ids = {root_dir: 2}
     next_id = [16]
     children = {root_dir: 0}
@@ -117,13 +156,14 @@ def build(root_dir, size, volname, out):
     def walk(d):
         for name in sorted(os.listdir(d)):
             p = os.path.join(d, name)
-            if os.path.islink(p):
-                raise SystemExit(f'symlinks are not supported: {p}')
+            assert name.isascii(), p
             cnid = next_id[0]
             next_id[0] += 1
             parent = ids[d]
             children[d] += 1
-            if os.path.isdir(p):
+            if os.path.islink(p):
+                entries.append([cnid, parent, name, False, len(os.readlink(p)), 0o755, p])
+            elif os.path.isdir(p):
                 ids[p] = cnid
                 children[p] = 0
                 entries.append([cnid, parent, name, True, None, 0o755, p])
@@ -131,6 +171,11 @@ def build(root_dir, size, volname, out):
             else:
                 entries.append([cnid, parent, name, False, os.stat(p).st_size, os.stat(p).st_mode & 0o777, p])
     walk(root_dir)
+    if journal:
+        for name, length in (('.journal', JOURNAL), ('.journal_info_block', BLOCK)):
+            entries.append([next_id[0], 2, name, False, length, 0, b''])
+            next_id[0] += 1
+            children[root_dir] += 1
 
     # layout: block 0 header, then allocation file, extents file, catalog file, file data
     bitmap_blocks = (total_blocks // 8 + BLOCK - 1) // BLOCK
@@ -138,7 +183,9 @@ def build(root_dir, size, volname, out):
     ext_start = alloc_start + bitmap_blocks
     ext_blocks = NODE // BLOCK
     cat_start = ext_start + ext_blocks
-    cat_nodes = 4
+    # size the catalog with placeholder extents, the records do not change size
+    count = len(btree_nodes(NODE, catalog(entries, {e[0]: (0, 0) for e in entries}, children, root_dir, volname, now))[0])
+    cat_nodes = max(4, count + 1)
     cat_blocks = cat_nodes * NODE // BLOCK
     nxt = cat_start + cat_blocks
     files = {}
@@ -150,25 +197,12 @@ def build(root_dir, size, volname, out):
     used = nxt
     assert used + 1 <= total_blocks, 'image too small'
 
-    recs = []
-    recs.append((sort_key(1, volname), cat_key(1, volname) + folder_rec(2, children[root_dir], now)))
-    recs.append((sort_key(2, ''), cat_key(2, '') + thread_rec(3, 1, volname)))
-    for cnid, parent, name, is_dir, length, mode, _ in entries:
-        if is_dir:
-            body = folder_rec(cnid, children[_], now)
-            kind = 3
-        else:
-            start, n = files[cnid]
-            body = file_rec(cnid, length, [(start, n)], now, mode)
-            kind = 4
-        recs.append((sort_key(parent, name), cat_key(parent, name) + body))
-        recs.append((sort_key(cnid, ''), cat_key(cnid, '') + thread_rec(kind, parent, name)))
-    recs.sort(key=lambda r: r[0])
-    leaf = leaf_node(NODE, [r[1] for r in recs])
-
+    recs = catalog(entries, files, children, root_dir, volname, now)
+    nodes, depth, root, last_leaf = btree_nodes(NODE, recs)
+    assert len(nodes) == count
     max_key = 516
-    cat = (btree_header_node(NODE, 1, 1, len(recs), 1, 1, cat_nodes, cat_nodes - 2, max_key, 6, 0xcf) +
-           leaf + bytes(NODE * (cat_nodes - 2)))
+    cat = (btree_header_node(NODE, depth, root, len(recs), 1, last_leaf, cat_nodes, cat_nodes - 1 - count, max_key, 6, 0xcf) +
+           b''.join(nodes) + bytes(NODE * (cat_nodes - 1 - count)))
     extfile = btree_header_node(NODE, 0, 0, 0, 0, 0, 1, 0, 10, 4, 0)
     # extents overflow file: one header node, no records
     extfile = btree_header_node(NODE, 0, 0, 0, 0, 0, 1, 0, 10, 4, 0)
@@ -188,12 +222,24 @@ def build(root_dir, size, volname, out):
     for e in entries:
         if not e[3]:
             out.seek(files[e[0]][0] * BLOCK)
+            if e[6] == b'':
+                continue
+            if os.path.islink(e[6]):
+                out.write(os.readlink(e[6]).encode())
+                continue
             with open(e[6], 'rb') as f:
                 shutil.copyfileobj(f, out, 1 << 22)
 
+    attributes, version, info_block = 0x100, b'10.0', 0
+    if journal:
+        (jstart, _), (info_block, _) = files[entries[-2][0]], files[entries[-1][0]]
+        # JournalInfoBlock: in this file system, needs init
+        put(info_block * BLOCK, u32(1 | 4) + bytes(32) + u64(jstart * BLOCK) + u64(JOURNAL))
+        attributes, version = 0x2100, b'HFSJ'
+
     nfiles = sum(1 for e in entries if not e[3])
     nfolders = sum(1 for e in entries if e[3])
-    vh = (b'H+' + u16(4) + u32(0x100) + u32(0x31302e30) + u32(0) +
+    vh = (b'H+' + u16(4) + u32(attributes) + version + u32(info_block) +
           u32(now) * 4 + u32(nfiles) + u32(nfolders) + u32(BLOCK) + u32(total_blocks) +
           u32(total_blocks - used - 1) + u32(used) + u32(BLOCK) + u32(BLOCK) +
           u32(next_id[0]) + u32(1) + u64(1) + bytes(32) +
@@ -217,8 +263,9 @@ if __name__ == '__main__':
     ap.add_argument('out')
     ap.add_argument('--size', default='8M')
     ap.add_argument('--name', default='BCM2711Root')
+    ap.add_argument('--journal', action='store_true')
     a = ap.parse_args()
     size = parse_size(a.size) // BLOCK * BLOCK
     with open(a.out, 'wb') as f:
-        build(a.dir.rstrip('/'), size, a.name, f)
+        build(a.dir.rstrip('/'), size, a.name, f, a.journal)
     print(f'{a.out}: {size} bytes')

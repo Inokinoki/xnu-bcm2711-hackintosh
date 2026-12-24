@@ -1,0 +1,72 @@
+diff --git a/bsd/dev/bcm2837_sd.c b/bsd/dev/bcm2837_sd.c
+index 9921ca3..9699199 100644
+--- a/bsd/dev/bcm2837_sd.c
++++ b/bsd/dev/bcm2837_sd.c
+@@ -19,6 +19,7 @@
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
++#include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+@@ -407,16 +408,55 @@ bcm2837_sd_psize(__unused dev_t dev)
+ 	return sd.ready ? (int)MIN(sd.nblocks, INT_MAX) : -1;
+ }
+ 
++/*
++ * Raw device I/O. Not physio(): that hands the strategy routine a buffer with the user's own address, and the
++ * CPU does the copying here. Through a kernel buffer instead.
++ */
++static int
++bcm2837_sd_rw(struct uio *uio, bool write)
++{
++	const uint64_t bytes = sd.nblocks * SECSIZE;
++	const uint32_t bufsize = MAX_BLOCKS * SECSIZE;
++	int error = 0;
++
++	if (uio_offset(uio) < 0 || (uio_offset(uio) % SECSIZE) || (uio_resid(uio) % SECSIZE)) {
++		return EINVAL;
++	}
++	uint8_t *buf = kalloc_data(bufsize, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	while (error == 0 && uio_resid(uio) > 0) {
++		uint64_t off = (uint64_t)uio_offset(uio);
++		if (off >= bytes) {
++			error = write ? ENOSPC : 0;     /* reading: end of file */
++			break;
++		}
++		uint32_t n = (uint32_t)MIN(MIN((uint64_t)uio_resid(uio), bytes - off), bufsize);
++		if (write && (error = uiomove((const char *)buf, (int)n, uio))) {
++			break;
++		}
++		lck_mtx_lock(&bcm2837_sd_lock);
++		error = sd_xfer(sd.base + off / SECSIZE, n / SECSIZE, buf, write);
++		lck_mtx_unlock(&bcm2837_sd_lock);
++		if (!write && error == 0) {
++			error = uiomove((const char *)buf, (int)n, uio);
++		}
++	}
++	kfree_data(buf, bufsize);
++	return error;
++}
++
+ static int
+-bcm2837_sd_read(dev_t dev, struct uio *uio, __unused int ioflag)
++bcm2837_sd_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return physio(bcm2837_sd_strategy, NULL, dev, B_READ, minphys, uio, (int)SECSIZE);
++	return bcm2837_sd_rw(uio, false);
+ }
+ 
+ static int
+-bcm2837_sd_write(dev_t dev, struct uio *uio, __unused int ioflag)
++bcm2837_sd_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return physio(bcm2837_sd_strategy, NULL, dev, B_WRITE, minphys, uio, (int)SECSIZE);
++	return bcm2837_sd_rw(uio, true);
+ }
+ 
+ static const struct bdevsw bcm2837_sd_bdevsw = {

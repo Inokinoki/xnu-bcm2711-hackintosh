@@ -97,10 +97,35 @@ SDIMG=sd.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 60
   pointers.
 - Harmless messages: `not in trust cache`, and `nano zone abandoned due to inability to reserve vm space`.
 
+## Apple's launchd
+
+`/sbin/launchd` of 13.5 as PID 1, on QEMU, with its signed job list (`System/Library/xpc`). It finishes the early boot
+tasks ("Early boot complete. Continuing system boot.") and starts daemons through `xpcproxy`; `ps` shows `syslogd`, `logd`
+and `dirhelper` running as its children. About 60 more jobs fail with "Missing executable" because their programs were
+not in the image. **This was a probing kernel and image, not a clean result**: the two audit calls were replaced by stubs
+that return success, and `/sbin/fsck` by `/usr/bin/true`. What stood in the way:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| assertion `launchd + 89116`: `0x4e` | `setaudit_addr()` gives ENOSYS, the BCM2837 configuration has no `config_audit` | patch 0058 |
+| `fsck` fails: could not freeze volume | HFS+ freezes only a volume with a journal | `tools/mkhfsroot.py --journal` |
+| panic in `sd_xfer()` when `fsck` reads `/dev/rsdroot0` | our SD driver wrote to the user address `physio()` gave it | patch 0057 |
+| one boot hung while the other CPUs started | not investigated; patches 0053 and 0054 (branch `claude/smp-self-ipi`) are about such hangs | taken into this branch |
+
+0057 and 0058 apply after 0053-0056 but have **not been built or booted**.
+
+- The boot tasks that must be there: `fsck`, `mount`, `cc_fips_test`, `dirs_cleaner` (their plist is inside `launchd`).
+  `cc_fips_test` passes all of corecrypto's self tests, a good check of the emulation.
+- `/etc`, `/var` and `/tmp` are links into `private`, whose contents come from `System/Library/Templates/Data`. An
+  executable `/etc/rc.server` runs as a boot task, handy to look around with `ps`.
+- It is slow: 2m50s to the end of early boot, 4m20s to the first daemons, and `launchd` alone used 4 minutes of CPU
+  time. How much of that is the emulation has not been measured.
+- Open: `logd` was restarted at least once, and `launchctl list` from `rc.server` prints nothing.
+
 ## Not done
 
 1. Real hardware.
-2. Apple's `launchd` and the daemons.
+2. `launchd` with patches 0057 and 0058 and the real `fsck`, then more of the daemons.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
 5. The macOS desktop needs much more than CPU instructions: WindowServer and a GPU driver, `launchd` and XPC, and

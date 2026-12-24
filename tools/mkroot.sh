@@ -1,7 +1,7 @@
 #!/bin/sh
 # Turn the userland root that CI builds (artifact userland-arm64-root) into an HFS+ root image for the RAM disk
-# of tools/pi4-qemu-boot.sh. macOS only: the image is made with hdiutil, which, unlike tools/mkhfsroot.py,
-# handles hundreds of files and symlinks.
+# of tools/pi4-qemu-boot.sh. macOS only: the image is made with hdiutil (tools/mkhfsroot.py does it
+# on Linux).
 #
 #   tools/mkroot.sh ROOT OUT.img [SIZE_MB]
 #
