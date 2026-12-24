@@ -1,0 +1,35 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f41b75b..559ad97 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5885,6 +5885,10 @@ is_arm64e_running_as_arm64(const struct image_params *imgp)
+ 
+ _Atomic uint64_t libmalloc_experiment_factors = 0;
+ 
++#if defined(__arm64__)
++extern bool a72_arm64e_enabled; /* sleh.c */
++#endif
++
+ static int
+ exec_add_apple_strings(struct image_params *imgp,
+     const load_result_t *load_result)
+@@ -6114,6 +6118,19 @@ exec_add_apple_strings(struct image_params *imgp,
+ 		imgp->ip_applec++;
+ 	}
+ #endif
++#if defined(__arm64__)
++	/*
++	 * a72_arm64e=1: without this string dyld takes arm64e libraries from disk only if they are platform binaries,
++	 * which this kernel cannot tell; those in the shared cache are not affected.
++	 */
++	if (a72_arm64e_enabled) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("arm64e_abi=all"), UIO_SYSSPACE, FALSE);
++		if (error) {
++			goto bad;
++		}
++		imgp->ip_applec++;
++	}
++#endif /* __arm64__ */
+ 	/*
+ 	 * Add main thread mach port name
+ 	 * +1 uref on main thread port, this ref will be extracted by libpthread in __pthread_init

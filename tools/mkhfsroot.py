@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build a small, read-only-style HFS+ root image from a directory, without mounting.
 
-  mkhfsroot.py DIR OUT.img [--size 8M] [--name BCM2711Root] [--journal]
+  mkhfsroot.py DIR OUT.img [--size 8M] [--name BCM2711Root] [--journal] [--meta META.json]
 
 For bring-up and tests: directories, regular files and symlinks with ASCII names;
-no hard links or xattrs. Everything is owned by root. --journal: a journal that the
+no hard links or xattrs. Everything is owned by root, unless
+--meta names a JSON file {path: [mode, uid, gid]} (tools/apfs/extract.py writes it). --journal: a journal that the
 kernel initializes at the first mount (Apple's fsck needs one on a mounted root).
 Check the result with: fsck.hfsplus -n OUT.img
 """
-import argparse, os, shutil, struct, sys, time
+import argparse, json, os, shutil, struct, sys, time
 
 BLOCK = 4096
 NODE = 16384
@@ -48,14 +49,14 @@ def perms(mode, uid=0, gid=0):
     return u32(uid) + u32(gid) + bytes([0, 0]) + u16(mode) + u32(0)
 
 
-def folder_rec(cnid, valence, now):
+def folder_rec(cnid, valence, now, meta=(0o755, 0, 0)):
     return (u16(1) + u16(0) + u32(valence) + u32(cnid) + u32(now) * 4 + u32(0) +
-            perms(0o40755) + bytes(16) + bytes(16) + u32(0) + u32(0))
+            perms(0o40000 | meta[0], *meta[1:]) + bytes(16) + bytes(16) + u32(0) + u32(0))
 
 
-def file_rec(cnid, size, extents, now, mode, link=False):
+def file_rec(cnid, size, extents, now, meta, link=False):
     return (u16(2) + u16(2) + u32(0) + u32(cnid) + u32(now) * 4 + u32(0) +
-            perms((0o120000 if link else 0o100000) | mode) + (b'slnkrhap' if link else bytes(8)) + bytes(8) + bytes(16) + u32(0) + u32(0) +
+            perms((0o120000 if link else 0o100000) | meta[0], *meta[1:]) + (b'slnkrhap' if link else bytes(8)) + bytes(8) + bytes(16) + u32(0) + u32(0) +
             fork(size, extents) + fork(0, []))
 
 
@@ -135,7 +136,7 @@ def catalog(entries, files, children, root_dir, volname, now):
     recs = [((1, volname), folder_rec(2, children[root_dir], now)), ((2, ''), thread_rec(3, 1, volname))]
     for cnid, parent, name, is_dir, length, mode, path in entries:
         if is_dir:
-            body = folder_rec(cnid, children[path], now)
+            body = folder_rec(cnid, children[path], now, mode)
         else:
             body = file_rec(cnid, length, [files[cnid]], now, mode, os.path.islink(path))
         recs.append(((parent, name), body))
@@ -144,7 +145,7 @@ def catalog(entries, files, children, root_dir, volname, now):
     return [(cat_key(*k), d) for k, d in recs]
 
 
-def build(root_dir, size, volname, out, journal=False):
+def build(root_dir, size, volname, out, journal=False, meta={}):
     """Write the image to the file object out. File data is copied in pieces, the rest of the image stays sparse."""
     now = int(time.time()) + EPOCH
     total_blocks = size // BLOCK
@@ -157,23 +158,25 @@ def build(root_dir, size, volname, out, journal=False):
         for name in sorted(os.listdir(d)):
             p = os.path.join(d, name)
             assert name.isascii(), p
+            name = name.replace(':', '/')		# as the kernel stores it
+            owner = meta.get(os.path.relpath(p, root_dir))
             cnid = next_id[0]
             next_id[0] += 1
             parent = ids[d]
             children[d] += 1
             if os.path.islink(p):
-                entries.append([cnid, parent, name, False, len(os.readlink(p)), 0o755, p])
+                entries.append([cnid, parent, name, False, len(os.readlink(p)), owner or (0o755, 0, 0), p])
             elif os.path.isdir(p):
                 ids[p] = cnid
                 children[p] = 0
-                entries.append([cnid, parent, name, True, None, 0o755, p])
+                entries.append([cnid, parent, name, True, None, owner or (0o755, 0, 0), p])
                 walk(p)
             else:
-                entries.append([cnid, parent, name, False, os.stat(p).st_size, os.stat(p).st_mode & 0o777, p])
+                entries.append([cnid, parent, name, False, os.stat(p).st_size, owner or (os.stat(p).st_mode & 0o777, 0, 0), p])
     walk(root_dir)
     if journal:
         for name, length in (('.journal', JOURNAL), ('.journal_info_block', BLOCK)):
-            entries.append([next_id[0], 2, name, False, length, 0, b''])
+            entries.append([next_id[0], 2, name, False, length, (0, 0, 0), b''])
             next_id[0] += 1
             children[root_dir] += 1
 
@@ -264,8 +267,10 @@ if __name__ == '__main__':
     ap.add_argument('--size', default='8M')
     ap.add_argument('--name', default='BCM2711Root')
     ap.add_argument('--journal', action='store_true')
+    ap.add_argument('--meta')
     a = ap.parse_args()
+    meta = json.load(open(a.meta)) if a.meta else {}
     size = parse_size(a.size) // BLOCK * BLOCK
     with open(a.out, 'wb') as f:
-        build(a.dir.rstrip('/'), size, a.name, f, a.journal)
+        build(a.dir.rstrip('/'), size, a.name, f, a.journal, meta)
     print(f'{a.out}: {size} bytes')

@@ -99,11 +99,38 @@ SDIMG=sd.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 60
 
 ## Apple's launchd
 
-`/sbin/launchd` of 13.5 as PID 1, on QEMU, with its signed job list (`System/Library/xpc`). It finishes the early boot
-tasks ("Early boot complete. Continuing system boot.") and starts daemons through `xpcproxy`; `ps` shows `syslogd`, `logd`
-and `dirhelper` running as its children. About 60 more jobs fail with "Missing executable" because their programs were
-not in the image. **This was a probing kernel and image, not a clean result**: the two audit calls were replaced by stubs
-that return success, and `/sbin/fsck` by `/usr/bin/true`. What stood in the way:
+### The whole system volume
+
+Apple's complete 13.5 system volume (425,125 entries, 18 GB) boots on QEMU `raspi4b` with the kernel of CI run 51534091001
+(patches 0053-0058), the real `fsck` and nothing stubbed: `launchd` finishes early boot, starts daemons, and `getty`
+prints `Darwin/BSD (localhost) (console)` and `login:`. `sw_vers` says macOS 13.5, 22G74. Text console only.
+
+```
+unzip UniversalMac_13.5_22G74_Restore.ipsw 096-63007-081.dmg 096-62994-081.dmg    # 12 GB download, from Apple
+7z e 096-63007-081.dmg 4.apfs                                                     # 096-62994-081.dmg is APFS already
+mkdir -p build/apfs
+gcc -O2 -shared -fPIC -o build/apfs/liblzvn.so tools/apfs/lzvn.c
+gcc -O2 -shared -fPIC -Ilibzbitmap -o build/apfs/libzbm.so libzbitmap/libzbitmap.c
+tools/apfs/extract.py 4.apfs system system.json
+tools/apfs/extract.py 096-62994-081.dmg cryptex cryptex.json '^(?!.*(x86_64|aot_shared))'
+tools/apfs/check_signatures.py cryptex/System/Library/dyld/dyld_shared_cache_arm64e*   # page hashes against Apple's signature
+tools/apfs/stage.py system system.json cryptex cryptex.json stage meta.json            # says what is left out and why
+tools/mkhfsroot.py stage mac.img --size 32G --journal --meta meta.json
+SDIMG=mac.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 1500
+```
+
+With all 383 services enabled the restarts swamp the machine, so `stage.py` enables 20. From `launchd`'s log:
+
+| Service | Result |
+|---|---|
+| `logd`, `powerd`, `securityd`, `distnoted`, `fseventsd`, `KernelEventAgent`, `getty` | start and stay up |
+| `usbmuxd`, and the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache. The kernel passes `arm64e_abi` to dyld only when built with pointer authentication: **patch 0059, not built or booted yet** |
+| `UserEventAgent` | "Error setting low space io policy": needs an entitlement, and the kernel's AMFI stub has none |
+| `opendirectoryd` (exit 71), `diskarbitrationd` (exit 70), `configd` (one SIGSEGV) | not investigated. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
+
+`auearlyboot` cannot enter its sandbox (no Sandbox kext) and `launchctl list` dies of SIGPIPE; the boot goes on.
+
+What stood in the way of `launchd` before:
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -112,20 +139,19 @@ that return success, and `/sbin/fsck` by `/usr/bin/true`. What stood in the way:
 | panic in `sd_xfer()` when `fsck` reads `/dev/rsdroot0` | our SD driver wrote to the user address `physio()` gave it | patch 0057 |
 | one boot hung while the other CPUs started | not investigated; patches 0053 and 0054 (branch `claude/smp-self-ipi`) are about such hangs | taken into this branch |
 
-0057 and 0058 apply after 0053-0056 but have **not been built or booted**.
+`tools/pi-probe.S` is a PID 1 that checks 0057 and 0058 (audit calls, raw SD reads and writes; it **writes** at 240 MiB of
+the card, use a 256 MiB image).
 
 - The boot tasks that must be there: `fsck`, `mount`, `cc_fips_test`, `dirs_cleaner` (their plist is inside `launchd`).
   `cc_fips_test` passes all of corecrypto's self tests, a good check of the emulation.
 - `/etc`, `/var` and `/tmp` are links into `private`, whose contents come from `System/Library/Templates/Data`. An
   executable `/etc/rc.server` runs as a boot task, handy to look around with `ps`.
-- It is slow: 2m50s to the end of early boot, 4m20s to the first daemons, and `launchd` alone used 4 minutes of CPU
-  time. How much of that is the emulation has not been measured.
-- Open: `logd` was restarted at least once, and `launchctl list` from `rc.server` prints nothing.
+- It is slow: about 8 minutes to the end of early boot with the whole volume.
 
 ## Not done
 
 1. Real hardware.
-2. `launchd` with patches 0057 and 0058 and the real `fsck`, then more of the daemons.
+2. Patch 0059, then `opendirectoryd`, so that somebody can log in, and more of the daemons.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
 5. The macOS desktop needs much more than CPU instructions: WindowServer and a GPU driver, `launchd` and XPC, and

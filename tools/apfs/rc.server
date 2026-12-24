@@ -1,0 +1,19 @@
+#!/bin/sh
+# /etc/rc.server for tools/apfs/stage.py: Apple's launchd runs it as a boot task. Prints a status report on the console.
+export MallocNanoZone=0
+lim() { t=$1; shift; echo "PI> $*"; "$@" & p=$!; ( sleep $t; kill -9 $p ) >/dev/null 2>&1 & w=$!; wait $p; echo "PI= $?"; kill $w 2>/dev/null; }
+{ echo "PI: rc.server"; sw_vers; uname -a; mount; } >/dev/console 2>&1
+( n=0; while :; do sleep 45; n=$((n+1)); { echo "PI: ps $n"; uptime; ps axo pid,ppid,user,state,time,comm; echo "PI: ps end"
+  if [ $n = 6 ]; then
+    lim 60 id
+    lim 60 /bin/zsh -c 'print zsh $ZSH_VERSION on $OSTYPE; print $((2**0.5))'
+    lim 60 perl -e 'printf "perl %vd %s\n", $^V, $^O'
+    lim 60 sysctl hw.model hw.ncpu hw.memsize kern.osproductversion kern.osversion
+    lim 60 dscl . -read /Users/root UserShell
+    lim 90 plutil -p /System/Library/CoreServices/SystemVersion.plist
+    echo "PI: why services exited"
+    grep -aE 'exited (with|due)' /private/var/log/com.apple.xpc.launchd/launchd.log | sed 's/^.*(system\///' | sort -k4 | uniq -c -f3 | cut -c1-220 | head -60
+    echo "PI: demo end"
+  fi; } >/dev/console 2>&1
+done ) </dev/null >/dev/null 2>&1 &
+exit 0
