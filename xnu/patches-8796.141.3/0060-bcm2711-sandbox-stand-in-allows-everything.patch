@@ -1,0 +1,86 @@
+diff --git a/bsd/kern/kern_resource.c b/bsd/kern/kern_resource.c
+index d5fd541..62b2445 100644
+--- a/bsd/kern/kern_resource.c
++++ b/bsd/kern/kern_resource.c
+@@ -2397,6 +2397,7 @@ out:
+ 	return error;
+ }
+ 
++extern bool a72_arm64e_enabled; /* sleh.c */
+ #define ALLOW_LOW_SPACE_WRITES_ENTITLEMENT \
+ 	"com.apple.private.vfs.allow-low-space-writes"
+ static int
+@@ -2424,7 +2425,8 @@ iopolicysys_vfs_allow_lowspace_writes(struct proc *p, int cmd, int scope,
+ 		break;
+ 	}
+ 
+-	if (!IOCurrentTaskHasEntitlement(ALLOW_LOW_SPACE_WRITES_ENTITLEMENT)) {
++	/* a72_arm64e=1: Apple's daemons quit without it, and this kernel cannot read their entitlements */
++	if (!a72_arm64e_enabled && !IOCurrentTaskHasEntitlement(ALLOW_LOW_SPACE_WRITES_ENTITLEMENT)) {
+ 		error = EPERM;
+ 		goto out;
+ 	}
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 982c6ed..d36d69b 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -106,6 +106,7 @@
+ #endif
+ 
+ #include <libkern/section_keywords.h>
++#include <os/atomic_private.h>
+ 
+ /*
+  * define MB_DEBUG to display run-time debugging information
+@@ -1548,6 +1549,37 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+ 	return error;
+ }
+ 
++#if defined(__arm64__)
++extern bool a72_arm64e_enabled; /* sleh.c */
++
++/*
++ * a72_arm64e=1: a stand-in for Apple's closed Sandbox policy, so that daemons which quit when they cannot enter
++ * their sandbox get further. NOTHING IS SANDBOXED: entering a sandbox succeeds without any effect, and checks say
++ * "allowed", which is the truth. Calls that return data fail as they do without the policy, and are logged once.
++ */
++static int
++a72_sandbox_syscall(struct proc *p, int call)
++{
++	static _Atomic uint64_t logged[2];
++
++	switch (call) {
++	case 0:         /* apply a compiled profile */
++	case 1:         /* apply a named profile */
++	case 2:         /* sandbox_check(); the result in user space stays 0: allowed, not sandboxed */
++	case 22:        /* is this profile built in? Yes: saves compiling it only to ignore it */
++		return 0;
++	default:
++		if (call >= 0 && call < 128) {
++			uint64_t bit = 1ull << (call % 64);
++			if (!(os_atomic_or_orig(&logged[call / 64], bit, relaxed) & bit)) {
++				printf("BCM2711 sandbox: call %d not supported (first from pid %d)\n", call, proc_getpid(p));
++			}
++		}
++		return ENOPOLICY;
++	}
++}
++#endif /* __arm64__ */
++
+ /*
+  * __mac_syscall: Perform a MAC policy system call
+  *
+@@ -1616,6 +1648,13 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 		mac_policy_list_unbusy();
+ 	}
+ 
++#if defined(__arm64__)
++	/* no policy of that name (one that returned ENOPOLICY itself would not be called Sandbox here) */
++	if (error == ENOPOLICY && a72_arm64e_enabled && strcmp(target, "Sandbox") == 0) {
++		error = a72_sandbox_syscall(p, uap->call);
++	}
++#endif /* __arm64__ */
++
+ done:
+ 	return error;
+ }

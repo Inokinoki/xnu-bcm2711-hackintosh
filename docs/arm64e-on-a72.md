@@ -124,10 +124,10 @@ With all 383 services enabled the restarts swamp the machine, so `stage.py` enab
 | Service | Result |
 |---|---|
 | `powerd`, `securityd`, `fseventsd`, `KernelEventAgent`, `getty` | start, no exit logged in two boots |
-| `opendirectoryd` (exit 71), `distnoted` (exit 1) | both exit when `sandbox_init()` fails, seen in their code: there is no Sandbox policy in this kernel. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
+| `opendirectoryd` (exit 71), `distnoted` (exit 1) | both exit when `sandbox_init()` fails, seen in their code: there is no Sandbox policy in this kernel. **Patch 0060** (not built yet) says yes to entering a sandbox, without sandboxing anything. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
 | `logd` (exit 78, once a boot, then restarted) | not investigated |
 | `usbmuxd`, and the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache. The kernel passes `arm64e_abi` to dyld only when built with pointer authentication: fixed by **patch 0059** (CI run 51635351125): `perl` runs, no exits of `usbmuxd`, nor of `configd`, which had crashed with SIGSEGV |
-| `UserEventAgent` | "Error setting low space io policy": needs an entitlement, and the kernel's AMFI stub has none |
+| `UserEventAgent` | "Error setting low space io policy": needs an entitlement, and the kernel's AMFI stub has none. Patch 0060 drops that one check with `a72_arm64e=1` |
 | `diskarbitrationd` (exit 70) | one of ten setup steps fails, the log does not say which |
 
 `auearlyboot` cannot enter its sandbox (no Sandbox kext) and `launchctl list` dies of SIGPIPE; the boot goes on.
