@@ -124,10 +124,11 @@ With all 383 services enabled the restarts swamp the machine, so `stage.py` enab
 | Service | Result |
 |---|---|
 | `powerd`, `securityd`, `fseventsd`, `KernelEventAgent`, `getty` | start, no exit logged in two boots |
-| `logd` (exit 78, once), `distnoted` (exit 1, twice) | exited in one of two boots; not investigated |
-| `usbmuxd`, and the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache. The kernel passes `arm64e_abi` to dyld only when built with pointer authentication: **patch 0059, not built yet**. With that string put into the 0058 kernel binary by hand, `perl` runs, `usbmuxd` stays up and `configd` did not crash (one boot) |
+| `opendirectoryd` (exit 71), `distnoted` (exit 1) | both exit when `sandbox_init()` fails, seen in their code: there is no Sandbox policy in this kernel. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
+| `logd` (exit 78, once a boot, then restarted) | not investigated |
+| `usbmuxd`, and the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache. The kernel passes `arm64e_abi` to dyld only when built with pointer authentication: fixed by **patch 0059** (CI run 51635351125): `perl` runs, no exits of `usbmuxd`, nor of `configd`, which had crashed with SIGSEGV |
 | `UserEventAgent` | "Error setting low space io policy": needs an entitlement, and the kernel's AMFI stub has none |
-| `opendirectoryd` (exit 71), `diskarbitrationd` (exit 70), `configd` (SIGSEGV, once or twice a boot) | not investigated. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
+| `diskarbitrationd` (exit 70) | one of ten setup steps fails, the log does not say which |
 
 `auearlyboot` cannot enter its sandbox (no Sandbox kext) and `launchctl list` dies of SIGPIPE; the boot goes on.
 
@@ -152,7 +153,7 @@ the card, use a 256 MiB image).
 ## Not done
 
 1. Real hardware.
-2. Patch 0059, then `opendirectoryd`, so that somebody can log in, and more of the daemons.
+2. A Sandbox policy for `opendirectoryd`, so that somebody can log in, and more of the daemons.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
 5. The macOS desktop needs much more than CPU instructions: WindowServer and a GPU driver, `launchd` and XPC, and
