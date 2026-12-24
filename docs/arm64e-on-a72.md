@@ -123,10 +123,11 @@ With all 383 services enabled the restarts swamp the machine, so `stage.py` enab
 
 | Service | Result |
 |---|---|
-| `logd`, `powerd`, `securityd`, `distnoted`, `fseventsd`, `KernelEventAgent`, `getty` | start and stay up |
+| `powerd`, `securityd`, `fseventsd`, `KernelEventAgent`, `getty` | start, no exit logged in two boots |
+| `logd` (exit 78, once), `distnoted` (exit 1, twice) | exited in one of two boots; not investigated |
 | `usbmuxd`, and the command `perl` | `dyld` refuses arm64e libraries that are not in the shared cache. The kernel passes `arm64e_abi` to dyld only when built with pointer authentication: **patch 0059, not built or booted yet** |
 | `UserEventAgent` | "Error setting low space io policy": needs an entitlement, and the kernel's AMFI stub has none |
-| `opendirectoryd` (exit 71), `diskarbitrationd` (exit 70), `configd` (one SIGSEGV) | not investigated. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
+| `opendirectoryd` (exit 71), `diskarbitrationd` (exit 70), `configd` (SIGSEGV, once or twice a boot) | not investigated. Without `opendirectoryd` nobody can log in, and `dscl` hangs |
 
 `auearlyboot` cannot enter its sandbox (no Sandbox kext) and `launchctl list` dies of SIGPIPE; the boot goes on.
 
