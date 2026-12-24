@@ -66,11 +66,42 @@ Result with the kernel of CI run 51456246513 on QEMU `raspi4b`, 4 CPUs:
 
 QEMU's Cortex-A72 has AES, PMULL, SHA-1 and SHA-256, unlike the BCM2711: those were only checked by `run.sh`.
 
+## Apple's own binaries from macOS 13.5
+
+Tried with files of `UniversalMac_13.5_22G74_Restore.ipsw`, unmodified: `/usr/lib/dyld`, the arm64e shared cache and four
+commands. **Apple's files stay on the local disk (`build/`, ignored by git): do not commit them or put them in CI artifacts.**
+
+Where they are: the system volume is `096-63007-081.dmg` (`4.apfs` inside it holds `bin`, `sbin`, `usr`), and the shared
+cache is in the SystemOS cryptex `096-62994-081.dmg`, `System/Library/dyld/dyld_shared_cache_arm64e` and `.01`, 3.4 GB.
+7-Zip reads both images, but the cache files are compressed with decmpfs type 14 (LZBITMAP, 64K chunks in the resource
+fork), which it does not know; [libzbitmap](https://github.com/eafer/libzbitmap) decodes it. The page hashes in the code
+signatures of the cache and the four commands match after unpacking.
+
+`tools/pi-run.S` is a PID 1 that runs a list of commands and prints their wait status. The cache does not fit in a RAM disk:
+
+```
+SRC=pi-run.S tools/mkpi-init.sh root/sbin/launchd      # root: also bin, usr/bin, usr/lib/dyld, System/Library/dyld, dev
+tools/mkhfsroot.py root sd.img --size 4G
+SDIMG=sd.img EXTRA_BOOTARGS=a72_arm64e=1 tools/pi4-qemu-boot.sh KERNEL 60
+```
+
+| QEMU `raspi4b` | `ls -l /` | `echo`, `uname -a`, `zsh` (pipe, loop, floating point) |
+|---|---|---|
+| kernel of CI run 51456246513 | works | killed (status 0xa): `fixup_page(): unknown pointer_format 12` |
+| same, `map_with_linking_np` patched to return ENOTSUP | works | work |
+| same, `a72_arm64e=0` | exec fails, errno 86 | exec fails, errno 86 |
+
+- The shared cache needed nothing: without pointer authentication `vm_shared_region_slide_page_v3()` already writes
+  authenticated pointers as plain ones.
+- The kernel's page-in fixups knew the arm64e formats only with `HAS_APPLE_PAC`. **Patch 0056** enables them with unsigned
+  pointers. The second row is a stand-in that makes dyld apply the fixups itself; 0056 has only been syntax-checked, not
+  built or booted.
+- Harmless messages: `not in trust cache`, and `nano zone abandoned due to inability to reserve vm space`.
+
 ## Not done
 
-1. Real hardware, and one of Apple's own binaries.
-2. dyld: accept arm64e images, and apply their authenticated fixups as plain pointers. The kernel's own page-in fixups
-   (`vm_dyld_pager.c`) only know the arm64e formats with `HAS_APPLE_PAC`.
+1. Real hardware. A kernel with patch 0056.
+2. Apple's `launchd` and the daemons.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
 5. The macOS desktop needs much more than CPU instructions: WindowServer and a GPU driver, `launchd` and XPC, and

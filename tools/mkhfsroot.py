@@ -9,7 +9,7 @@ the tree is limited to a few hundred entries. A real iOS root needs
 mkfs.hfsplus + mount + rsync as root (see the notes in README.md).
 Check the result with: fsck.hfsplus -n OUT.img
 """
-import argparse, os, struct, sys, time
+import argparse, os, shutil, struct, sys, time
 
 BLOCK = 4096
 NODE = 16384
@@ -105,10 +105,11 @@ def leaf_node(node_size, records):
     return bytes(node)
 
 
-def build(root_dir, size, volname):
+def build(root_dir, size, volname, out):
+    """Write the image to the file object out. File data is copied in pieces, the rest of the image stays sparse."""
     now = int(time.time()) + EPOCH
     total_blocks = size // BLOCK
-    entries = []		# (cnid, parent, name, is_dir, data|None, mode)
+    entries = []		# (cnid, parent, name, is_dir, length|None, mode, path)
     ids = {root_dir: 2}
     next_id = [16]
     children = {root_dir: 0}
@@ -128,8 +129,7 @@ def build(root_dir, size, volname):
                 entries.append([cnid, parent, name, True, None, 0o755, p])
                 walk(p)
             else:
-                data = open(p, 'rb').read()
-                entries.append([cnid, parent, name, False, data, os.stat(p).st_mode & 0o777, p])
+                entries.append([cnid, parent, name, False, os.stat(p).st_size, os.stat(p).st_mode & 0o777, p])
     walk(root_dir)
 
     # layout: block 0 header, then allocation file, extents file, catalog file, file data
@@ -144,7 +144,7 @@ def build(root_dir, size, volname):
     files = {}
     for e in entries:
         if not e[3]:
-            n = max(1, (len(e[4]) + BLOCK - 1) // BLOCK)
+            n = max(1, (e[4] + BLOCK - 1) // BLOCK)
             files[e[0]] = (nxt, n)
             nxt += n
     used = nxt
@@ -153,13 +153,13 @@ def build(root_dir, size, volname):
     recs = []
     recs.append((sort_key(1, volname), cat_key(1, volname) + folder_rec(2, children[root_dir], now)))
     recs.append((sort_key(2, ''), cat_key(2, '') + thread_rec(3, 1, volname)))
-    for cnid, parent, name, is_dir, data, mode, _ in entries:
+    for cnid, parent, name, is_dir, length, mode, _ in entries:
         if is_dir:
             body = folder_rec(cnid, children[_], now)
             kind = 3
         else:
             start, n = files[cnid]
-            body = file_rec(cnid, len(data), [(start, n)], now, mode)
+            body = file_rec(cnid, length, [(start, n)], now, mode)
             kind = 4
         recs.append((sort_key(parent, name), cat_key(parent, name) + body))
         recs.append((sort_key(cnid, ''), cat_key(cnid, '') + thread_rec(kind, parent, name)))
@@ -173,18 +173,23 @@ def build(root_dir, size, volname):
     # extents overflow file: one header node, no records
     extfile = btree_header_node(NODE, 0, 0, 0, 0, 0, 1, 0, 10, 4, 0)
 
-    img = bytearray(size)
+    def put(offset, data):
+        out.seek(offset)
+        out.write(data)
+
+    out.truncate(size)
     # allocation bitmap: everything below `used` plus the last block (alternate header)
     bm = bytearray(bitmap_blocks * BLOCK)
     for b in list(range(used)) + [total_blocks - 1]:
         bm[b // 8] |= 0x80 >> (b % 8)
-    img[alloc_start * BLOCK:alloc_start * BLOCK + len(bm)] = bm
-    img[ext_start * BLOCK:ext_start * BLOCK + len(extfile)] = extfile
-    img[cat_start * BLOCK:cat_start * BLOCK + len(cat)] = cat
+    put(alloc_start * BLOCK, bm)
+    put(ext_start * BLOCK, extfile)
+    put(cat_start * BLOCK, cat)
     for e in entries:
         if not e[3]:
-            start, _ = files[e[0]]
-            img[start * BLOCK:start * BLOCK + len(e[4])] = e[4]
+            out.seek(files[e[0]][0] * BLOCK)
+            with open(e[6], 'rb') as f:
+                shutil.copyfileobj(f, out, 1 << 22)
 
     nfiles = sum(1 for e in entries if not e[3])
     nfolders = sum(1 for e in entries if e[3])
@@ -197,9 +202,8 @@ def build(root_dir, size, volname):
           fork(len(cat), [(cat_start, cat_blocks)], NODE) +
           fork(0, []) + fork(0, []))
     vh += bytes(512 - len(vh))
-    img[1024:1536] = vh
-    img[size - 1024:size - 512] = vh
-    return bytes(img)
+    put(1024, vh)
+    put(size - 1024, vh)
 
 
 def parse_size(s):
@@ -215,5 +219,6 @@ if __name__ == '__main__':
     ap.add_argument('--name', default='BCM2711Root')
     a = ap.parse_args()
     size = parse_size(a.size) // BLOCK * BLOCK
-    open(a.out, 'wb').write(build(a.dir.rstrip('/'), size, a.name))
+    with open(a.out, 'wb') as f:
+        build(a.dir.rstrip('/'), size, a.name, f)
     print(f'{a.out}: {size} bytes')

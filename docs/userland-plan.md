@@ -8,8 +8,8 @@ Component tags below come from Apple's manifest
 
 1. **Real macOS binaries cannot be reused.** On Apple Silicon every system binary is arm64e and lives in the dyld shared
    cache. arm64e uses `retaa`/`braa`/`ldraa`/`aut*`, which are UNDEFINED on ARMv8.0 (the A72 has no FEAT_PAuth). So
-   everything is rebuilt from source as plain `arm64`. (Patch 0055 can emulate these instructions; so far
-   only a static test program runs that way: `docs/arm64e-on-a72.md`.)
+   everything is rebuilt from source as plain `arm64`. (Patch 0055 can emulate these instructions; on
+   QEMU, Apple's 13.5 dyld, shared cache, `ls` and `zsh` run that way: `docs/arm64e-on-a72.md`.)
 2. **Not everything is open.** Missing from the 13.5 manifest: `launchd`, `libxpc`, `Libm`, `corecrypto`, `cctools/ld64`,
    `compiler-rt`, `libc++/libc++abi` (only upstream LLVM), and the closed `libsystem_*` pieces (trace, sandbox, featureflags,
    containermanager, coreservices, symptoms, networkextension, darwin, quarantine). These need a stub, an upstream

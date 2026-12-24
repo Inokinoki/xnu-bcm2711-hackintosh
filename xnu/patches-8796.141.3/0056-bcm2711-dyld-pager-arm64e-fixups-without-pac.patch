@@ -1,0 +1,67 @@
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+index b7290fa..edf58c3 100644
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -466,7 +466,26 @@ signPointer(
+ 	}
+ 	return KERN_SUCCESS;
+ }
++#elif defined(__arm64__)
++/*
++ * No pointer authentication: arm64e binaries run with unsigned pointers (a72_emulate.c).
++ */
++static kern_return_t
++signPointer(
++	uint64_t         unsignedAddr,
++	__unused void    *loc,
++	__unused bool    addrDiv,
++	__unused uint16_t diversity,
++	__unused uint32_t key,
++	__unused dyld_pager_t pager,
++	uint64_t         *signedAddr)
++{
++	*signedAddr = unsignedAddr;
++	return KERN_SUCCESS;
++}
++#endif /* defined(HAS_APPLE_PAC) */
+ 
++#if defined(__arm64__)
+ /*
+  * Apply fixups to a page used by a 64 bit process using pointer authentication.
+  */
+@@ -518,7 +537,7 @@ fixupPageAuth64(
+ 		bool isAuth = (value & 0x8000000000000000ULL);
+ 		bool isBind = (value & 0x4000000000000000ULL);
+ 		if (isAuth) {
+-			ptrauth_key key = (ptrauth_key)((value >> 49) & 0x3);
++			uint32_t    key = (uint32_t)((value >> 49) & 0x3);
+ 			bool        addrDiv = ((value & (1ULL << 48)) != 0);
+ 			uint16_t    diversity = (uint16_t)((value >> 32) & 0xFFFF);
+ 			uintptr_t   uVA = userVA + ((uintptr_t)chain - contents);
+@@ -563,7 +582,7 @@ fixupPageAuth64(
+ 	} while (delta != 0);
+ 	return KERN_SUCCESS;
+ }
+-#endif /* defined(HAS_APPLE_PAC) */
++#endif /* defined(__arm64__) */
+ 
+ 
+ /*
+@@ -649,7 +668,7 @@ fixup_page(
+ 	 * Route to the appropriate fixup routine
+ 	 */
+ 	switch (hdr->mwli_pointer_format) {
+-#if defined(HAS_APPLE_PAC)
++#if defined(__arm64__)
+ 	case DYLD_CHAINED_PTR_ARM64E:
+ 		fixupPageAuth64(userVA, contents, end_contents, pager, segInfo, pageIndex, false);
+ 		break;
+@@ -657,7 +676,7 @@ fixup_page(
+ 	case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+ 		fixupPageAuth64(userVA, contents, end_contents, pager, segInfo, pageIndex, true);
+ 		break;
+-#endif /* defined(HAS_APPLE_PAC) */
++#endif /* defined(__arm64__) */
+ 	case DYLD_CHAINED_PTR_64:
+ 		fixupPage64(contents, end_contents, link_info, segInfo, pageIndex, false);
+ 		break;
