@@ -157,7 +157,7 @@ the card, use a 256 MiB image).
 ## The login screen
 
 Apple's own login screen (`logind`, `loginwindow`, `SecurityAgent`, `WindowServer`) appears on QEMU `raspi4b` with patches
-0063 to 0065. No GPU: SkyLight's software compositor draws. No input devices yet, so nobody can log in.
+0063 to 0065. No GPU: SkyLight's software compositor draws.
 
 **How far this is tested:** 0063 to 0067 have **not been through CI**. Their source files were compiled with clang on Linux
 and linked into the kernel binary of CI run 51682861889, which then booted to the login screen. That does not test the
@@ -202,24 +202,29 @@ replaced by a small version (decoding the 6016x6016 original did not finish unde
 ## The desktop
 
 With automatic login the same test system goes from power-on to the Finder desktop, with menu bar and Dock, and
-`open "/System/Library/CoreServices/Applications/About This Mac.app"` shows Apple's window (Ventura 13.5; chip and serial
-number are empty, this machine does not provide them). Same limits as above: QEMU `raspi4b` with the development QEMU,
-0063 to 0065 linked into an older CI kernel, no keyboard or mouse. Set up by hand on the test disk, not by `stage.py`:
+`open "/System/Library/CoreServices/Applications/About This Mac.app"` shows Apple's window: "Raspberry Pi 4 Model B", Broadcom
+BCM2711, Ventura 13.5. macOS reads name and chip from `/product` in the device tree (`tools/pi_adt.py`). A USB mouse and
+keyboard work: clicks in the Dock and on the menu bar, typing and shortcuts in TextEdit. Same limits as above: QEMU
+`raspi4b` with the development QEMU, 0063 to 0067 linked into an older CI kernel. Set up by hand on the test disk, not by `stage.py`:
 
 - `autoLoginUser` in `/Library/Preferences/com.apple.loginwindow` and `/etc/kcpassword` (this stores the password in a
   form anybody can read: only for a throwaway account);
 - `/var/db/com.apple.xpc.launchd/disabled.501.plist` with all but some 30 user agents off, else they swamp the machine.
   `launchd` reads it only when it starts;
 - the `DidSee...` settings of `com.apple.SetupAssistant` for the account;
-- `caffeinate -u -d`: otherwise the display is switched off, and without input nothing wakes it.
+- `pmset -a displaysleep 0`, so that the display stays on.
+
+TextEdit cannot open a file it is asked to open ("could not be opened"). Probably because it is a sandboxed app: macOS
+hands it a permission for the file, and the stand-in of 0064 cannot issue any. Not investigated.
 
 The first login takes about half an hour under emulation: `lsd` builds the account's application database.
 
 ## Not done
 
 1. Real hardware.
-2. Keyboard and mouse for the login screen (USB, or QEMU input first).
+2. USB-A ports of the real Pi 4 (xHCI behind PCI Express), and its card slot with DMA (EMMC2). Logging in by typing the
+   password at the login screen was not tried.
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
-5. Using the desktop: needs input devices. Programs that sandbox themselves (`com.apple.security.app-sandbox`) failed when
+5. Programs that sandbox themselves (`com.apple.security.app-sandbox`) failed when
    started outside a login session; inside one they start.
