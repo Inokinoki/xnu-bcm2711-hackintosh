@@ -1,0 +1,246 @@
+diff --git a/bsd/dev/bcm2837_sd.c b/bsd/dev/bcm2837_sd.c
+--- a/bsd/dev/bcm2837_sd.c
++++ b/bsd/dev/bcm2837_sd.c
+@@ -4,10 +4,15 @@
+  * The SD host is SDHCI-compatible (Arasan). QEMU raspi4b attaches the card to the
+  * EMMC controller at 0xfe300000 (the default here); the real Pi 4 wires the SD slot to
+  * EMMC2 at 0xfe340000 (boot-arg sdbase=0xfe340000, untested on hardware). This
+- * driver runs it polled with PIO (no interrupts, no DMA, 1-bit bus), brings an
++ * driver runs it polled (no interrupts, 1-bit bus), brings an
+  * SD/SDHC card from idle to transfer state and exposes the whole card as the
+  * BSD disk sdroot0 (rsdroot0) with 512-byte sectors. Root on it with
+  * rd=sdroot0. Single outstanding request; all access is under one mutex.
++ *
++ * Data of the controller at 0xfe300000 goes through a channel of the chip's DMA engine and a buffer in the first GB
++ * of memory, which the engine can reach; on QEMU that is many times faster than reading the data register 128 times
++ * per sector. PIO remains for the other controller, with boot-arg sddma=0, and when the engine reports an error. The
++ * DMA path was tested on QEMU only.
+  */
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <sys/param.h>
+@@ -25,9 +30,12 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
++#include <vm/vm_kern.h>
++#include <vm/pmap.h>
+ 
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ 
+ #define EMMC_PHYS_DEFAULT       0xfe300000ULL
+ #define EMMC_SIZE       0x100
+@@ -77,6 +85,31 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define MAX_BLOCKS      128u            /* per command */
+ #define TIMEOUT_NS      (1ull * NSEC_PER_SEC)
+ 
++/* DMA engine (BCM2835 ARM Peripherals, chapter 4), channel 5 */
++#define DMA_PHYS        0xfe007000ULL
++#define DMA_CHANNEL     5u
++#define DMA_CS          (DMA_CHANNEL * 0x100 + 0x00)
++#define DMA_CONBLK_AD   (DMA_CHANNEL * 0x100 + 0x04)
++#define DMA_ENABLE      0xff0
++#define DMA_CS_ACTIVE   (1u << 0)
++#define DMA_CS_END      (1u << 1)
++#define DMA_CS_ERROR    (1u << 8)
++#define DMA_CS_RESET    (1u << 31)
++#define DMA_TI_WAITRESP (1u << 3)
++#define DMA_TI_DESTINC  (1u << 4)
++#define DMA_TI_DESTDREQ (1u << 6)
++#define DMA_TI_SRCINC   (1u << 8)
++#define DMA_TI_SRCDREQ  (1u << 10)
++#define DMA_TI_EMMC     (11u << 16)     /* paced by the EMMC controller */
++/* bus addresses: how the engine sees memory and the data register of the controller at EMMC_PHYS_DEFAULT */
++#define DMA_MEMORY      0xc0000000u
++#define DMA_EMMC_DATA   (0x7e300000u + R_DATA)
++#define DMA_BYTES       (MAX_BLOCKS * SECSIZE)
++
++struct sd_dma_block {
++	uint32_t ti, source, dest, length, stride, next, zero[2];
++} __attribute__((aligned(32)));
++
+ static struct {
+ 	vm_offset_t regs;
+ 	uint32_t rca;
+@@ -86,6 +119,9 @@ static struct {
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
++	vm_offset_t dma;        /* the engine's registers, 0: PIO */
++	uint8_t *dmabuf;        /* DMA_BYTES of data, then the control block */
++	uint64_t dmabuf_phys;
+ } sd;
+ 
+ static LCK_GRP_DECLARE(bcm2837_sd_grp, "bcm2837_sd");
+@@ -267,6 +303,85 @@ sd_card_init(void)
+ 	return sd_set_clock(0x02u << 8);        /* faster once the card is selected */
+ }
+ 
++static inline uint32_t
++dma_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(sd.dma + off);
++}
++
++static inline void
++dma_wr(uint32_t off, uint32_t val)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(sd.dma + off) = val;
++}
++
++static void
++sd_dma_init(void)
++{
++	uint32_t on = 1;
++	vm_offset_t va = 0;
++
++	PE_parse_boot_argn("sddma", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	/* physically contiguous, in the first GB */
++	if (kmem_alloc_contig(kernel_map, &va, DMA_BYTES + PAGE_SIZE, PAGE_MASK, (0x40000000u >> PAGE_SHIFT) - 1, 0,
++	    KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
++		return;
++	}
++	sd.dmabuf = (uint8_t *)va;
++	sd.dmabuf_phys = ml_vtophys(va);
++	sd.dma = ml_io_map(DMA_PHYS, PAGE_SIZE);
++	if (sd.dma != 0) {
++		dma_wr(DMA_ENABLE, dma_rd(DMA_ENABLE) | 1u << DMA_CHANNEL);
++		dma_wr(DMA_CS, DMA_CS_RESET);
++		delay(10);
++	}
++}
++
++/* Move the data of a command that was just issued, from or to dmabuf. */
++static int
++sd_dma_run(uint32_t bytes, bool write)
++{
++	struct sd_dma_block *block = (struct sd_dma_block *)(sd.dmabuf + DMA_BYTES);
++	const uint32_t memory = DMA_MEMORY | (uint32_t)sd.dmabuf_phys;
++	uint64_t deadline;
++	uint32_t cs;
++
++	*block = (struct sd_dma_block) {
++		.ti = DMA_TI_WAITRESP | DMA_TI_EMMC |
++	    (write ? DMA_TI_SRCINC | DMA_TI_DESTDREQ : DMA_TI_DESTINC | DMA_TI_SRCDREQ),
++		.source = write ? memory : DMA_EMMC_DATA,
++		.dest = write ? DMA_EMMC_DATA : memory,
++		.length = bytes,
++	};
++	flush_dcache64((addr64_t)block, sizeof(*block), false);
++	flush_dcache64((addr64_t)sd.dmabuf, bytes, false);
++
++	nanoseconds_to_absolutetime(TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	dma_wr(DMA_CS, DMA_CS_END);
++	dma_wr(DMA_CONBLK_AD, memory + DMA_BYTES);
++	dma_wr(DMA_CS, DMA_CS_ACTIVE);
++	while (!((cs = dma_rd(DMA_CS)) & (DMA_CS_END | DMA_CS_ERROR))) {
++		if (mach_absolute_time() > deadline || (sd_rd(R_INTERRUPT) & INT_ERROR)) {
++			cs = DMA_CS_ERROR;
++			break;
++		}
++		delay(1);
++	}
++	if (cs & DMA_CS_ERROR) {
++		dma_wr(DMA_CS, DMA_CS_RESET);
++		return EIO;
++	}
++	if (!write) {
++		flush_dcache64((addr64_t)sd.dmabuf, bytes, false);      /* drop what was read ahead meanwhile */
++	}
++	return 0;
++}
++
+ /* Transfer `n` sectors starting at `lba` between the card and `buf`. */
+ static int
+ sd_xfer(uint64_t lba, uint32_t n, uint8_t *buf, bool write)
+@@ -276,10 +391,22 @@ sd_xfer(uint64_t lba, uint32_t n, uint8_t *buf, bool write)
+ 	uint32_t index = write ? (n > 1 ? 25 : 24) : (n > 1 ? 18 : 17);
+ 	int error;
+ 
++	if (sd.dma != 0 && write) {
++		memcpy(sd.dmabuf, buf, n * SECSIZE);
++	}
+ 	sd_wr(R_BLKSIZECNT, (n << 16) | SECSIZE);
+ 	if ((error = sd_cmd(index, CMD_RSPNS_48 | CMD_CRCCHK | CMD_IXCHK | CMD_ISDATA, arg, tm, NULL))) {
+ 		return error;
+ 	}
++	if (sd.dma != 0) {
++		if ((error = sd_dma_run(n * SECSIZE, write))) {
++			return error;
++		}
++		if (!write) {
++			memcpy(buf, sd.dmabuf, n * SECSIZE);
++		}
++		goto moved;
++	}
+ 	for (uint32_t b = 0; b < n; b++) {
+ 		if ((error = sd_wait_int(write ? INT_WRITE_RDY : INT_READ_RDY))) {
+ 			return error;
+@@ -297,6 +424,7 @@ sd_xfer(uint64_t lba, uint32_t n, uint8_t *buf, bool write)
+ 			}
+ 		}
+ 	}
++moved:
+ 	if ((error = sd_wait_int(INT_DATA_DONE))) {
+ 		return error;
+ 	}
+@@ -304,6 +432,17 @@ sd_xfer(uint64_t lba, uint32_t n, uint8_t *buf, bool write)
+ 	return 0;
+ }
+ 
++/* Initialize the card again; it keeps its size and partition. */
++static int
++sd_card_restart(void)
++{
++	const uint64_t nblocks = sd.nblocks;
++	const int error = sd_card_init();
++
++	sd.nblocks = nblocks;
++	return error;
++}
++
+ static int
+ bcm2837_sd_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
+@@ -342,6 +481,15 @@ bcm2837_sd_strategy(buf_t bp)
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint32_t n = MIN((count - done) / SECSIZE, MAX_BLOCKS);
+ 		error = sd_xfer(sd.base + off / SECSIZE + done / SECSIZE, n, (uint8_t *)vaddr + done, write);
++		if (error && sd.dma != 0) {
++			/* start the card over and go on without DMA */
++			printf("BCM2837 SD: DMA failed (%d), using PIO\n", error);
++			sd.dma = 0;
++			error = sd_card_restart();
++			if (error == 0) {
++				error = sd_xfer(sd.base + off / SECSIZE + done / SECSIZE, n, (uint8_t *)vaddr + done, write);
++			}
++		}
+ 		if (error) {
+ 			break;
+ 		}
+@@ -526,6 +674,9 @@ bcm2837_sd_init(void)
+ 	}
+ 	lck_mtx_lock(&bcm2837_sd_lock);
+ 	error = sd_card_init();
++	if (error == 0 && emmc_phys == EMMC_PHYS_DEFAULT) {
++		sd_dma_init();
++	}
+ 	lck_mtx_unlock(&bcm2837_sd_lock);
+ 	if (error) {
+ 		printf("BCM2837 SD: card init failed: %d\n", error);
+@@ -551,7 +702,8 @@ bcm2837_sd_init(void)
+ 	devfs_make_node(sd.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sdroot0");
+ 	devfs_make_node(makedev(sd.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsdroot0");
+ 	sd.ready = true;
+-	printf("BCM2837 SD: %s card, %llu MiB\n", sd.sdhc ? "SDHC" : "SDSC", sd.nblocks * SECSIZE >> 20);
++	printf("BCM2837 SD: %s card, %llu MiB, %s\n", sd.sdhc ? "SDHC" : "SDSC", sd.nblocks * SECSIZE >> 20,
++	    sd.dma != 0 ? "DMA" : "PIO");
+ 	return 0;
+ }
+ 

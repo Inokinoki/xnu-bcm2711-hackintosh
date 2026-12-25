@@ -159,7 +159,7 @@ the card, use a 256 MiB image).
 Apple's own login screen (`logind`, `loginwindow`, `SecurityAgent`, `WindowServer`) appears on QEMU `raspi4b` with patches
 0063 to 0065. No GPU: SkyLight's software compositor draws. No input devices yet, so nobody can log in.
 
-**How far this is tested:** 0063 to 0065 have **not been through CI**. Their source files were compiled with clang on Linux
+**How far this is tested:** 0063 to 0067 have **not been through CI**. Their source files were compiled with clang on Linux
 and linked into the kernel binary of CI run 51682861889, which then booted to the login screen. That does not test the
 changes to `security/mac_base.c` and `bsd/kern/kern_resource.c`, nor the build itself. The development QEMU in
 `prototypes/graphics/qemu/` ran the arm64e instructions directly; with the kernel's emulation (stock QEMU) the login
@@ -178,9 +178,11 @@ replaced by a small version (decoding the 6016x6016 original did not finish unde
 |---|---|---|
 | 0063 | signatures count as signed, the platform flag and entitlements are read from them, `PRIV_WORK_INTERVAL` goes by its entitlement | **Nothing checks who signed: any program can claim to be Apple's and give itself any entitlement** |
 | 0064 | "Sandbox" and "Quarantine" policies that answer macOS's calls, `security.mac.sandbox.sentinel` | nothing is sandboxed or quarantined |
-| 0065 | `IOSurfaceRoot`, `IOMobileFramebuffer`, `IOHIDSystem` | no GPU, no input; any program can look at any window |
+| 0065 | `IOSurfaceRoot`, `IOMobileFramebuffer`, `IOHIDSystem` | no GPU; any program can look at any window |
+| 0066 | `IOHIDEventService` and a driver for USB keyboards and mice on the DWC2 controller (QEMU: `-device usb-kbd -device usb-mouse`) | on a real Pi 4 that controller is the USB-C connector; the USB-A ports have no driver. Tested on QEMU only |
+| 0067 | SD card data through the chip's DMA engine instead of 128 register reads per sector (boot-arg `sddma=0`: the old way) | not for the real Pi 4's card slot, which is on another controller. Tested on QEMU only |
 
-All three do nothing without `a72_arm64e=1`.
+0063 to 0066 do nothing without `a72_arm64e=1`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
