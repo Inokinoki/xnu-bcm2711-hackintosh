@@ -91,6 +91,9 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None, sip0=None):
     # read by IOPMrootDomain: no idle sleep. The CPUs cannot be suspended (BCM2837CPU::haltCPU() panics), and macOS's
     # powerd puts an idle Mac to sleep after some minutes.
     defaults.prop('sleep-disabled', struct.pack('<I', 1))
+    # The board's "xsmall" configuration caps vnodes at 1024 ("vnode: table is full"), far too few for macOS. This is
+    # what XNU computes without the cap for 1.5 GB of memory (size / 64 KB + 1024).
+    defaults.prop('kern.maxvnodes', struct.pack('<I', 25600))
 
     # pe_arm_get_soc_base_phys(): the SoC base is ranges[1] of arm-io (the parent
     # address). Zero there disables the platform setup, including the timebase.

@@ -159,11 +159,10 @@ the card, use a 256 MiB image).
 Apple's own login screen (`logind`, `loginwindow`, `SecurityAgent`, `WindowServer`) appears on QEMU `raspi4b` with patches
 0063 to 0065. No GPU: SkyLight's software compositor draws.
 
-**How far this is tested:** 0063 to 0067 have **not been through CI**. Their source files were compiled with clang on Linux
-and linked into the kernel binary of CI run 51682861889, which then booted to the login screen. That does not test the
-changes to `security/mac_base.c` and `bsd/kern/kern_resource.c`, nor the build itself. The development QEMU in
-`prototypes/graphics/qemu/` ran the arm64e instructions directly; with the kernel's emulation (stock QEMU) the login
-screen never finished loading. A real Pi was not tried.
+**How far this is tested:** the kernel of CI run 51842041337 (0063 to 0067) boots to the desktop, about 10 minutes after
+power-on; mouse, keyboard and "About This Mac" work. That is with the development QEMU in `prototypes/graphics/qemu/`, which
+runs the arm64e instructions directly; with the kernel's emulation (stock QEMU) the login screen never finished loading. A
+real Pi was not tried.
 
 ```
 tools/apfs/stage.py --graphics system system.json cryptex cryptex.json stage meta.json
@@ -193,6 +192,7 @@ replaced by a small version (decoding the 6016x6016 original did not finish unde
 | surfaces in a compressed format | Core Animation's default on arm64e | `CAEnableIOSurfaceCompression` = NO (`stage.py`) |
 | language chooser instead of the login screen | a new Mac | `/var/db/.AppleSetupDone` (`stage.py`) |
 | kernel panic "CPU halt/suspend is not implemented" after some minutes at the login screen | `powerd` puts the idle Mac to sleep | `sleep-disabled` in the device tree's `/defaults`, which XNU reads itself (`tools/pi_adt.py`) |
+| `vnode: table is full`, everything very slow | the board's `xsmall` configuration caps vnodes (open files and folders) at 1024 | `kern.maxvnodes` in the device tree's `/defaults` (`tools/pi_adt.py`) |
 | administrator dialog instead of the login screen | `authd` cannot ask `diskmanagementd`, resets its database at every start, and the login request comes meanwhile | enable `com.apple.diskmanagementd` (`stage.py`) |
 | no login screen on the second boot | Apple's `dirs_cleaner` fails on HFS+ with "Invalid argument", so `/var/run/*.didRunThisBoot` stays | `rc.server` empties `/var/run` and `/tmp` |
 | "Unapproved caller" from `SecurityAgent` | it wants callers with the platform flag | 0063 |
@@ -205,7 +205,7 @@ With automatic login the same test system goes from power-on to the Finder deskt
 `open "/System/Library/CoreServices/Applications/About This Mac.app"` shows Apple's window: "Raspberry Pi 4 Model B", Broadcom
 BCM2711, Ventura 13.5. macOS reads name and chip from `/product` in the device tree (`tools/pi_adt.py`). A USB mouse and
 keyboard work: clicks in the Dock and on the menu bar, typing and shortcuts in TextEdit. Same limits as above: QEMU
-`raspi4b` with the development QEMU, 0063 to 0067 linked into an older CI kernel. Set up by hand on the test disk, not by `stage.py`:
+`raspi4b` with the development QEMU. Set up by hand on the test disk, not by `stage.py`:
 
 - `autoLoginUser` in `/Library/Preferences/com.apple.loginwindow` and `/etc/kcpassword` (this stores the password in a
   form anybody can read: only for a throwaway account);
