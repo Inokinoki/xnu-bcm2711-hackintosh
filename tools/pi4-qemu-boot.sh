@@ -48,8 +48,9 @@ set -- "$KERNEL" "$OUT/payload.bin" --mem-size "$MEM_SIZE"
 # at the Pi's 54 MHz they are 0.11 s and 55 ms. Emulated cores are host threads, and a host with fewer cores than
 # the guest deschedules a lock holder for longer than that, so a ticket-lock waiter panics ("Ticket spinlock ...
 # timeout", seen in CI with cpus=4 on a 3-core runner). With SMP, wait up to 10 s (spin) and 5 s (ticket).
+# The scale is for the lock inside mutexes ("Mutex interlock ... timeout", 0.23 s, seen while the host was busy): 9 s.
 LOCK_ARGS=
-[ "$CPUS" -le 1 ] || LOCK_ARGS=" slto_us=10000000 tlto_us=5000000"
+[ "$CPUS" -le 1 ] || LOCK_ARGS=" slto_us=10000000 tlto_us=5000000 ml-timeout-lock-panic-scale=40"
 if [ -n "${RAMDISK:-}" ]; then
     set -- "$@" --ramdisk "$RAMDISK"
     : "${CMDLINE:=debug=0xc serial=3 cpus=$CPUS$LOCK_ARGS wdt=-1 keepsyms=1 kt_fixed_zones=120 -noprogress rd=md0}"

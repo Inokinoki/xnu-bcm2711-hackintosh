@@ -1,0 +1,1207 @@
+diff --git a/iokit/Kernel/arm/BCM2711HIDEvents.cpp b/iokit/Kernel/arm/BCM2711HIDEvents.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711HIDEvents.cpp
+@@ -0,0 +1,483 @@
++/*
++ * IOHIDEventService for the Raspberry Pi 4 (BCM2711), a72_arm64e=1 only.
++ *
++ * macOS 13.5 reads keyboards and mice through services of this name: a client maps a queue and finds events in it.
++ * The formats and calls are those of Apple's IOHIDFamily-1915.140.3 (IOHIDEventData.h, IOHIDEventStructDefs.h,
++ * IOHIDEventServiceUserClient.cpp), which is not part of this build. Key repeat, pointer speed and keyboard layouts
++ * are the business of macOS. Like Apple's, the service is only for programs with the entitlement
++ * com.apple.hid.system.user-access-service; on this kernel any program can claim that.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "BCM2711HIDEvents.h"
++#include <IOKit/IOUserClient.h>
++#include <kern/clock.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++
++/* IOHIDEventTypes.h */
++enum {
++	kEventButton   = 2,
++	kEventKeyboard = 3,
++	kEventScroll   = 6,
++	kEventPointer  = 17,
++	kEventAbsolute = 1u << 0,
++};
++
++/* IOHIDEventData.h: the header of a queue element; events follow, children after their parent */
++struct ElementHeader {
++	uint64_t timeStamp, senderID;
++	uint32_t options, attributeLength, eventCount;
++} __attribute__((packed, aligned(4)));
++struct EventBase {
++	uint32_t size, type, options;
++	uint8_t  depth, reserved[3];
++};
++struct KeyboardEvent {
++	EventBase base;
++	uint16_t  usagePage, usage;
++	uint32_t  down, flags;
++	uint8_t   pressCount, pad[3];
++};
++struct AxisEvent {              /* scroll */
++	EventBase base;
++	int32_t   x, y, z;      /* 16.16 */
++};
++struct PointerEvent {
++	EventBase base;
++	int32_t   x, y, z;
++	uint32_t  buttonMask;
++};
++struct ButtonEvent {
++	EventBase base;
++	uint32_t  mask;
++	int32_t   pressure;
++	uint8_t   number, clickCount, pad[2];
++	uint32_t  state;
++};
++static_assert(sizeof(ElementHeader) == 28 && sizeof(EventBase) == 16 && sizeof(KeyboardEvent) == 32 &&
++    sizeof(PointerEvent) == 32 && sizeof(ButtonEvent) == 32, "HID event layout");
++
++enum { kUsagePageGeneric = 1, kUsageMouse = 2, kUsageKeyboard = 6, kUsagePageLED = 8 };
++
++class IOHIDEventServiceUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOHIDEventServiceUserClient);
++
++	enum { kQueueBytes = 16384 };
++	IOHIDEventService *service = NULL;
++	bool               open = false;
++
++	void closeService(void);
++
++public:
++	IOSharedDataQueue *queue = NULL;
++
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOService *getService(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++
++private:
++	mach_port_t queuePort = MACH_PORT_NULL;
++};
++
++OSDefineMetaClassAndStructors(IOHIDEventService, IOService);
++OSDefineMetaClassAndStructors(IOHIDEventServiceUserClient, IOUserClient);
++
++static void
++setNumber(OSDictionary *d, const char *key, uint64_t value)
++{
++	OSNumber *n = OSNumber::withNumber(value, 32);
++
++	if (n != NULL) {
++		d->setObject(key, n);
++		n->release();
++	}
++}
++
++bool
++IOHIDEventService::init(OSDictionary *properties)
++{
++	bzero(clients, sizeof(clients));
++	clientLock = IOLockAlloc();
++	return clientLock != NULL && IOService::init(properties);
++}
++
++void
++IOHIDEventService::free(void)
++{
++	if (clientLock != NULL) {
++		IOLockFree(clientLock);
++	}
++	IOService::free();
++}
++
++IOHIDEventService *
++IOHIDEventService::create(IOService *provider, Kind kind, const char *product, uint16_t vendorID,
++    uint16_t productID, uint32_t locationID, LEDAction action, void *context)
++{
++	/* the user-space half: IOHIDFamily's personality in macOS names it with these type numbers */
++	static const char plugIn[] = "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin";
++	const uint32_t usage = kind == kKeyboard ? kUsageKeyboard : kUsageMouse;
++	IOHIDEventService *s = OSTypeAlloc(IOHIDEventService);
++	OSDictionary *d = OSDictionary::withCapacity(24);
++	OSDictionary *types = OSDictionary::withCapacity(2), *pair = OSDictionary::withCapacity(2);
++	OSArray *pairs = OSArray::withCapacity(1);
++	bool ok = false;
++
++	if (s != NULL && d != NULL && types != NULL && pair != NULL && pairs != NULL) {
++		OSString *path = OSString::withCString(plugIn);
++		if (path != NULL) {
++			types->setObject("7DDEECA8-A7B4-11DA-8A0E-0014519758EF", path);
++			types->setObject("FA12FA38-6F1A-11D4-BA0C-0005028F18D5", path);
++			path->release();
++		}
++		d->setObject("IOCFPlugInTypes", types);
++		setNumber(pair, "DeviceUsagePage", kUsagePageGeneric);
++		setNumber(pair, "DeviceUsage", usage);
++		pairs->setObject(pair);
++		d->setObject("DeviceUsagePairs", pairs);
++		setNumber(d, "PrimaryUsagePage", kUsagePageGeneric);
++		setNumber(d, "PrimaryUsage", usage);
++		setNumber(d, "VendorID", vendorID);
++		setNumber(d, "ProductID", productID);
++		setNumber(d, "LocationID", locationID);
++		setNumber(d, "ReportInterval", 8000);
++		if (kind == kMouse) {
++			setNumber(d, "HIDPointerResolution", 400u << 16);
++			setNumber(d, "HIDScrollResolution", 9u << 16);
++			setNumber(d, "HIDPointerButtonCount", 3);
++		}
++		ok = s->init(d);
++	}
++	if (ok) {
++		s->setProperty("Product", product);
++		s->setProperty("Transport", "USB");
++		s->setProperty("HIDServiceSupport", kOSBooleanTrue);
++		if (kind == kMouse) {
++			s->setProperty("HIDPointerAccelerationType", "HIDMouseAcceleration");
++			s->setProperty("HIDScrollAccelerationType", "HIDMouseScrollAcceleration");
++		}
++		s->ledAction = action;
++		s->ledContext = context;
++		ok = s->attach(provider);
++		if (ok && !s->start(provider)) {
++			s->detach(provider);
++			ok = false;
++		}
++	}
++	OSSafeReleaseNULL(types);
++	OSSafeReleaseNULL(pair);
++	OSSafeReleaseNULL(pairs);
++	OSSafeReleaseNULL(d);
++	if (!ok) {
++		OSSafeReleaseNULL(s);
++		return NULL;
++	}
++	s->registerService();
++	return s;
++}
++
++bool
++IOHIDEventService::addClient(IOHIDEventServiceUserClient *client)
++{
++	bool added = false;
++
++	IOLockLock(clientLock);
++	for (int i = 0; i < kClientsMax && !added; i++) {
++		if (clients[i] == NULL) {
++			clients[i] = client;
++			added = true;
++		}
++	}
++	IOLockUnlock(clientLock);
++	return added;
++}
++
++void
++IOHIDEventService::removeClient(IOHIDEventServiceUserClient *client)
++{
++	IOLockLock(clientLock);
++	for (int i = 0; i < kClientsMax; i++) {
++		if (clients[i] == client) {
++			clients[i] = NULL;
++		}
++	}
++	IOLockUnlock(clientLock);
++}
++
++void
++IOHIDEventService::post(const void *element, uint32_t size)
++{
++	IOLockLock(clientLock);
++	for (int i = 0; i < kClientsMax; i++) {
++		if (clients[i] != NULL) {
++			clients[i]->queue->enqueue(const_cast<void *>(element), size); /* full: the event is lost */
++		}
++	}
++	IOLockUnlock(clientLock);
++}
++
++static void
++setBase(EventBase *base, uint32_t type, uint32_t size, uint32_t options, uint8_t depth)
++{
++	base->type = type;
++	base->size = size;
++	base->options = options;
++	base->depth = depth;
++}
++
++static void
++setHeader(ElementHeader *header, uint64_t sender, uint32_t options, uint32_t count)
++{
++	header->timeStamp = mach_absolute_time();
++	header->senderID = sender;
++	header->options = options;
++	header->eventCount = count;
++}
++
++void
++IOHIDEventService::postKey(uint16_t usagePage, uint16_t usage, bool down)
++{
++	struct {
++		ElementHeader header;
++		KeyboardEvent key;
++	} __attribute__((packed, aligned(4))) e = {};
++
++	setHeader(&e.header, getRegistryEntryID(), kEventAbsolute, 1);
++	setBase(&e.key.base, kEventKeyboard, sizeof(e.key), kEventAbsolute, 0);
++	e.key.usagePage = usagePage;
++	e.key.usage = usage;
++	e.key.down = down;
++	e.key.pressCount = 1;
++	post(&e, sizeof(e));
++}
++
++void
++IOHIDEventService::postMouse(int32_t dx, int32_t dy, int32_t wheel, uint32_t newButtons)
++{
++	enum { kButtonsMax = 8 };
++	struct {
++		ElementHeader header;
++		PointerEvent  pointer;
++		ButtonEvent   button[kButtonsMax];
++	} __attribute__((packed, aligned(4))) e = {};
++	const uint32_t changed = (newButtons ^ buttons) & ((1u << kButtonsMax) - 1);
++	uint32_t n = 0;
++
++	if (dx != 0 || dy != 0 || changed != 0) {
++		for (uint32_t i = 0; i < kButtonsMax; i++) {
++			if (changed & (1u << i)) {
++				const bool down = newButtons & (1u << i);
++				setBase(&e.button[n].base, kEventButton, sizeof(e.button[n]), kEventAbsolute, 1);
++				e.button[n].mask = newButtons;
++				e.button[n].number = (uint8_t)(i + 1);
++				e.button[n].state = down;
++				e.button[n].pressure = down ? 0x10000 : 0;
++				e.button[n].clickCount = 1;
++				n++;
++			}
++		}
++		setHeader(&e.header, getRegistryEntryID(), 0, n + 1);
++		setBase(&e.pointer.base, kEventPointer, sizeof(e.pointer), 0, 0);
++		e.pointer.x = dx * 65536;
++		e.pointer.y = dy * 65536;
++		e.pointer.buttonMask = newButtons;
++		buttons = newButtons;
++		post(&e, (uint32_t)(sizeof(e) - (kButtonsMax - n) * sizeof(e.button[0])));
++	}
++	if (wheel != 0) {
++		struct {
++			ElementHeader header;
++			AxisEvent     scroll;
++		} __attribute__((packed, aligned(4))) w = {};
++		setHeader(&w.header, getRegistryEntryID(), 0, 1);
++		setBase(&w.scroll.base, kEventScroll, sizeof(w.scroll), 0, 0);
++		w.scroll.y = wheel * 65536;
++		post(&w, sizeof(w));
++	}
++}
++
++void
++IOHIDEventService::setLED(uint32_t usage, bool on)
++{
++	IOLockLock(clientLock);
++	if (ledAction != NULL) {
++		ledAction(ledContext, usage, on);
++	}
++	IOLockUnlock(clientLock);
++}
++
++void
++IOHIDEventService::detachLED(void)
++{
++	IOLockLock(clientLock);
++	ledAction = NULL;
++	IOLockUnlock(clientLock);
++}
++
++IOReturn
++IOHIDEventService::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	IOHIDEventServiceUserClient *client = OSTypeAlloc(IOHIDEventServiceUserClient);
++
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnNotPermitted;
++	}
++	if (!client->attach(this) || !client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++/* macOS's settings for this device; kept so that they can be read back */
++IOReturn
++IOHIDEventService::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSObject *old = copyProperty("HIDEventServiceProperties");
++	OSDictionary *merged = NULL;
++
++	if (d != NULL) {
++		OSDictionary *before = OSDynamicCast(OSDictionary, old);
++		merged = before ? OSDictionary::withDictionary(before) : OSDictionary::withCapacity(8);
++	}
++	if (merged != NULL) {
++		merged->merge(d);
++		setProperty("HIDEventServiceProperties", merged);
++		merged->release();
++	}
++	OSSafeReleaseNULL(old);
++	return d ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++bool
++IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	OSObject *allowed = copyClientEntitlement(owningTask, "com.apple.hid.system.user-access-service");
++	const bool ok = allowed == kOSBooleanTrue;
++
++	OSSafeReleaseNULL(allowed);
++	return ok && IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++bool
++IOHIDEventServiceUserClient::start(IOService *provider)
++{
++	service = OSDynamicCast(IOHIDEventService, provider);
++	queue = IOSharedDataQueue::withCapacity(kQueueBytes);
++	return service != NULL && queue != NULL && IOUserClient::start(provider);
++}
++
++void
++IOHIDEventServiceUserClient::closeService(void)
++{
++	if (open) {
++		service->removeClient(this);
++		open = false;
++	}
++}
++
++void
++IOHIDEventServiceUserClient::stop(IOService *provider)
++{
++	closeService();
++	IOUserClient::stop(provider);
++}
++
++void
++IOHIDEventServiceUserClient::free(void)
++{
++	OSSafeReleaseNULL(queue);
++	if (queuePort != MACH_PORT_NULL) {
++		releaseNotificationPort(queuePort);
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOHIDEventServiceUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOService *
++IOHIDEventServiceUserClient::getService(void)
++{
++	return service;
++}
++
++IOReturn
++IOHIDEventServiceUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
++    __unused UInt32 refCon)
++{
++	const mach_port_t old = queuePort;
++
++	queue->setNotificationPort(port);
++	queuePort = port;
++	if (old != MACH_PORT_NULL) {
++		releaseNotificationPort(old);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDEventServiceUserClient::clientMemoryForType(__unused UInt32 type, IOOptionBits *options,
++    IOMemoryDescriptor **memory)
++{
++	*options = 0;
++	*memory = queue->getMemoryDescriptor(); /* the caller's reference */
++	return *memory ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++IOReturn
++IOHIDEventServiceUserClient::setProperties(OSObject *properties)
++{
++	return service->setProperties(properties);
++}
++
++IOReturn
++IOHIDEventServiceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	enum { kOpen, kClose, kCopyEvent, kSetElementValue, kCopyMatchingEvent };
++
++	switch (selector) {
++	case kOpen:
++		if (!open) {
++			open = service->addClient(this);
++		}
++		return open ? kIOReturnSuccess : kIOReturnExclusiveAccess;
++	case kClose:
++		closeService();
++		return kIOReturnSuccess;
++	case kSetElementValue:  /* usage page, usage, value */
++		if (a->scalarInputCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		if (a->scalarInput[0] == kUsagePageLED) {
++			service->setLED((uint32_t)a->scalarInput[1], a->scalarInput[2] != 0);
++		}
++		return kIOReturnSuccess;
++	default:                /* no event is kept to be copied */
++		return kIOReturnUnsupported;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/Kernel/arm/BCM2711HIDEvents.h b/iokit/Kernel/arm/BCM2711HIDEvents.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711HIDEvents.h
+@@ -0,0 +1,49 @@
++/* Keyboards and mice as macOS's HID event system sees them; see BCM2711HIDEvents.cpp. */
++#pragma once
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOSharedDataQueue.h>
++
++class IOHIDEventServiceUserClient;
++
++class IOHIDEventService : public IOService {
++	OSDeclareDefaultStructors(IOHIDEventService);
++
++	enum { kClientsMax = 8 };
++	IOLock *clientLock = NULL;
++	IOHIDEventServiceUserClient *clients[kClientsMax];      /* open ones, under clientLock */
++	uint32_t buttons = 0;
++
++	void post(const void *element, uint32_t size);
++
++public:
++	enum Kind { kKeyboard, kMouse };
++	typedef void (*LEDAction)(void *context, uint32_t usage, bool on);
++
++	/* published under the provider; terminate() and release() it when the device goes away */
++	static IOHIDEventService *create(IOService *provider, Kind kind, const char *product, uint16_t vendorID,
++	    uint16_t productID, uint32_t locationID, LEDAction action, void *context);
++
++	/* call these from one thread per service */
++	void postKey(uint16_t usagePage, uint16_t usage, bool down);
++	void postMouse(int32_t dx, int32_t dy, int32_t wheel, uint32_t newButtons);
++
++	bool addClient(IOHIDEventServiceUserClient *client);
++	void removeClient(IOHIDEventServiceUserClient *client);
++	void setLED(uint32_t usage, bool on);
++
++	bool init(OSDictionary *properties = NULL) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++
++private:
++	LEDAction ledAction = NULL;     /* under clientLock */
++	void     *ledContext = NULL;
++
++public:
++	/* no more LED calls after this returns */
++	void detachLED(void);
++};
+diff --git a/iokit/Kernel/arm/BCM2711USB.cpp b/iokit/Kernel/arm/BCM2711USB.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711USB.cpp
+@@ -0,0 +1,635 @@
++/*
++ * USB keyboards and mice for the Raspberry Pi 4 (BCM2711), a72_arm64e=1 only.
++ *
++ * A small host driver for the DWC2 controller: QEMU's raspi4b has its USB devices there. On a real Pi 4 it is the
++ * USB-C connector; the four USB-A ports hang on another controller (xHCI behind PCI Express) that has NO DRIVER
++ * here. Tested on QEMU only.
++ *
++ * One kernel thread does everything: it finds devices, also behind hubs, asks for the simple "boot" reports every
++ * keyboard and mouse must support, and hands changes to IOHIDEventService. The bus runs at full speed, which
++ * avoids the split transactions a high speed hub would need. Nothing else on the bus is used.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "BCM2711HIDEvents.h"
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++
++extern "C" {
++extern bool a72_arm64e_enabled; /* sleh.c */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++}
++
++/* registers */
++enum {
++	GAHBCFG   = 0x008, GUSBCFG = 0x00c, GRSTCTL = 0x010, GINTMSK = 0x018, GRXFSIZ = 0x024, GNPTXFSIZ = 0x028,
++	GSNPSID   = 0x040, HPTXFSIZ = 0x100, HCFG = 0x400, HFNUM = 0x408, HPRT0 = 0x440, PCGCTL = 0xe00,
++	/* channel 0, the only one used */
++	HCCHAR    = 0x500, HCSPLT = 0x504, HCINT = 0x508, HCINTMSK = 0x50c, HCTSIZ = 0x510, HCDMA = 0x514,
++};
++enum : uint32_t {
++	GAHBCFG_DMA        = 1u << 5,
++	GUSBCFG_FORCEHOST  = 1u << 29,
++	GRSTCTL_CORE       = 1u << 0,
++	GRSTCTL_IDLE       = 1u << 31,
++	HCFG_FULLSPEEDONLY = 1u << 2,
++	HPRT0_CONNECTED    = 1u << 0,
++	HPRT0_CONNCHANGE   = 1u << 1,
++	HPRT0_ENABLED      = 1u << 2,
++	HPRT0_W1C          = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 5, /* written as 1 these clear; ENABLED too */
++	HPRT0_RESET        = 1u << 8,
++	HPRT0_POWER        = 1u << 12,
++	HCCHAR_ENABLE      = 1u << 31,
++	HCCHAR_DISABLE     = 1u << 30,
++	HCCHAR_ODDFRAME    = 1u << 29,
++	HCCHAR_LOWSPEED    = 1u << 17,
++	HCCHAR_IN          = 1u << 15,
++	HCINT_COMPLETE     = 1u << 0,
++	HCINT_HALTED       = 1u << 1,
++	HCINT_STALL        = 1u << 3,
++	HCINT_NAK          = 1u << 4,
++};
++enum { kPidData0 = 0, kPidData1 = 2, kPidSetup = 3 };
++enum { kTypeControl = 0, kTypeInterrupt = 3 };
++/* requests and descriptors */
++enum { kGetStatus = 0, kClearFeature = 1, kSetFeature = 3, kSetAddress = 5, kGetDescriptor = 6, kSetConfiguration = 9,
++       kSetReport = 9, kSetIdle = 10, kSetProtocol = 11 };
++enum { kDescDevice = 1, kDescConfiguration = 2, kDescInterface = 4, kDescEndpoint = 5, kDescHub = 0x29 };
++enum { kClassHID = 3, kClassHub = 9, kProtocolKeyboard = 1, kProtocolMouse = 2 };
++enum { kHubPortReset = 4, kHubPortPower = 8, kHubChangeConnection = 16, kHubChangeReset = 20 };
++
++#define DMA_BUS_OFFSET 0xc0000000u      /* how the VideoCore's bus shows the first GB of memory */
++
++struct USBSetup {
++	uint8_t  type, request;
++	uint16_t value, index, length;
++} __attribute__((packed));
++
++struct USBFunction {            /* a keyboard or mouse interface */
++	IOHIDEventService *service;
++	bool     keyboard, dataToggle;
++	uint8_t  interface, endpoint, packetSize;
++	uint8_t  last[8];
++	uint32_t interval;      /* ms */
++	uint64_t due;           /* ms */
++	int      failures;
++	volatile uint32_t ledsWanted;
++	uint32_t ledsSet;
++};
++
++struct USBDeviceState {
++	bool     used, lowSpeed, hub;
++	uint8_t  address, packetSize0, ports;
++	int      parent, port;  /* parent: index of the hub or -1 */
++	USBFunction function[2];
++	int      functions;
++};
++
++class BCM2711USB : public IOService {
++	OSDeclareDefaultStructors(BCM2711USB);
++
++	enum { kDevicesMax = 16, kBufferBytes = 1024, kPollMilliseconds = 8, kHubMilliseconds = 250, kFailuresMax = 50 };
++	volatile uint8_t *regs = NULL;
++	IOBufferMemoryDescriptor *memory = NULL;
++	uint8_t  *buffer = NULL;        /* setup packet at 0, data at 64 */
++	uint32_t  bufferBus = 0;
++	uint64_t  hubsDue = 0;
++	USBDeviceState devices[kDevicesMax];
++
++	uint32_t
++	rd(uint32_t off)
++	{
++		return *(volatile uint32_t *)(uintptr_t)(regs + off);
++	}
++	void
++	wr(uint32_t off, uint32_t value)
++	{
++		__asm__ volatile ("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(uintptr_t)(regs + off) = value;
++	}
++	static uint64_t milliseconds(void);
++	static void threadMain(void *self, wait_result_t);
++	static void ledChanged(void *context, uint32_t usage, bool on);
++
++	bool resetController(void);
++	uint32_t portStatus(void);
++	int  transaction(const USBDeviceState *d, int endpoint, bool in, int type, int pid, uint32_t bufferOffset,
++	    uint32_t length, uint32_t packetSize);
++	int  control(const USBDeviceState *d, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
++	    uint16_t length);
++	void addDevice(int parent, int port, bool lowSpeed);
++	void configure(USBDeviceState *d, uint16_t vendor, uint16_t product);
++	void addFunction(USBDeviceState *d, uint8_t interface, bool keyboard, const uint8_t *endpoint, uint16_t vendor,
++	    uint16_t product);
++	void removeDevice(int index);
++	void pollHub(int index);
++	void pollFunction(USBDeviceState *d, USBFunction *f, uint64_t now);
++	void keyboardReport(USBFunction *f, const uint8_t *report);
++	void mouseReport(USBFunction *f, const uint8_t *report, int length);
++	void run(void);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(BCM2711USB, IOService);
++
++uint64_t
++BCM2711USB::milliseconds(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++bool
++BCM2711USB::start(IOService *provider)
++{
++	OSData *base = OSDynamicCast(OSData, provider->getProperty("usb-base"));
++	thread_t thread;
++
++	if (!a72_arm64e_enabled || base == NULL || base->getLength() < sizeof(uint64_t) || !IOService::start(provider)) {
++		return false;
++	}
++	regs = (volatile uint8_t *)ml_io_map((vm_offset_t)*(const uint64_t *)base->getBytesNoCopy(), 0x1000);
++	if (regs == NULL || rd(GSNPSID) >> 16 != 0x4f54) {
++		IOLog("BCM2711 USB: no DWC2 controller\n");
++		return false;
++	}
++	/* the controller reaches the first GB; uncached, as its DMA does not see the caches */
++	memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, kBufferBytes, 0x3ffff000ULL);
++	if (memory == NULL || memory->prepare() != kIOReturnSuccess) {
++		return false;
++	}
++	const addr64_t physical = memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	if (physical == 0 || physical + kBufferBytes > 0x40000000ULL) {
++		return false;
++	}
++	buffer = (uint8_t *)memory->getBytesNoCopy();
++	bufferBus = (uint32_t)physical | DMA_BUS_OFFSET;
++	bzero(devices, sizeof(devices));
++
++	retain(); /* the thread's, for good */
++	if (kernel_thread_start(&BCM2711USB::threadMain, this, &thread) != KERN_SUCCESS) {
++		release();
++		return false;
++	}
++	thread_deallocate(thread);
++	registerService();
++	return true;
++}
++
++void
++BCM2711USB::threadMain(void *self, wait_result_t)
++{
++	((BCM2711USB *)self)->run();
++}
++
++bool
++BCM2711USB::resetController(void)
++{
++	int i;
++
++	wr(PCGCTL, 0);
++	wr(GINTMSK, 0);         /* polled */
++	for (i = 0; !(rd(GRSTCTL) & GRSTCTL_IDLE) && i < 100; i++) {
++		IOSleep(1);
++	}
++	wr(GRSTCTL, GRSTCTL_CORE);
++	for (i = 0; (rd(GRSTCTL) & GRSTCTL_CORE) && i < 100; i++) {
++		IOSleep(1);
++	}
++	if (rd(GRSTCTL) & GRSTCTL_CORE) {
++		return false;
++	}
++	wr(GUSBCFG, rd(GUSBCFG) | GUSBCFG_FORCEHOST);
++	IOSleep(30);
++	wr(HCFG, (rd(HCFG) & ~3u) | HCFG_FULLSPEEDONLY);
++	wr(GRXFSIZ, 1024);
++	wr(GNPTXFSIZ, 1024u << 16 | 1024);
++	wr(HPTXFSIZ, 1024u << 16 | 2048);
++	wr(GAHBCFG, GAHBCFG_DMA);
++	wr(HPRT0, (rd(HPRT0) & ~HPRT0_W1C) | HPRT0_POWER);
++	IOSleep(100);
++	return true;
++}
++
++/*
++ * One transfer of up to `length` bytes on channel 0. Returns the bytes moved, 0 also when an interrupt endpoint has
++ * nothing to say, or -1.
++ */
++int
++BCM2711USB::transaction(const USBDeviceState *d, int endpoint, bool in, int type, int pid, uint32_t bufferOffset,
++    uint32_t length, uint32_t packetSize)
++{
++	const uint32_t packets = max((length + packetSize - 1) / packetSize, 1u);
++	const uint32_t size = in ? packets * packetSize : length;
++	const uint64_t deadline = milliseconds() + (type == kTypeControl ? 1000 : 20);
++	uint32_t status;
++
++	wr(HCINT, ~0u);
++	wr(HCINTMSK, 0);
++	wr(HCSPLT, 0);
++	wr(HCTSIZ, size | packets << 19 | (uint32_t)pid << 29);
++	wr(HCDMA, bufferBus + bufferOffset);
++	wr(HCCHAR, packetSize | (uint32_t)endpoint << 11 | (in ? HCCHAR_IN : 0) | (d->lowSpeed ? HCCHAR_LOWSPEED : 0) |
++	    (uint32_t)type << 18 | 1u << 20 | (uint32_t)d->address << 22 |
++	    (rd(HFNUM) & 1 ? 0 : HCCHAR_ODDFRAME) | HCCHAR_ENABLE);
++
++	/* mostly done within microseconds; do not burn the CPU for longer */
++	for (int i = 0; !((status = rd(HCINT)) & HCINT_HALTED); i++) {
++		if (i < 20) {
++			IODelay(5);
++			continue;
++		}
++		if (milliseconds() > deadline) {
++			wr(HCCHAR, rd(HCCHAR) | HCCHAR_DISABLE | HCCHAR_ENABLE);
++			for (i = 0; !(rd(HCINT) & HCINT_HALTED) && i < 10; i++) {
++				IOSleep(1);
++			}
++			return type == kTypeInterrupt ? 0 : -1;
++		}
++		IOSleep(1);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (status & HCINT_COMPLETE) {
++		return (int)(in ? size - min(rd(HCTSIZ) & 0x7ffff, size) : length);
++	}
++	if (type == kTypeInterrupt && (status & HCINT_NAK)) {
++		return 0;
++	}
++	return -1;
++}
++
++/* a control transfer; data goes through buffer + 64 */
++int
++BCM2711USB::control(const USBDeviceState *d, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
++    uint16_t length)
++{
++	const bool in = type & 0x80;
++	const USBSetup setup = { type, request, value, index, length };
++	int moved = 0;
++
++	assert(length <= kBufferBytes - 64 - 64);
++	memcpy(buffer, &setup, sizeof(setup));
++	if (transaction(d, 0, false, kTypeControl, kPidSetup, 0, sizeof(setup), d->packetSize0) < 0) {
++		return -1;
++	}
++	if (length != 0) {
++		moved = transaction(d, 0, in, kTypeControl, kPidData1, 64, length, d->packetSize0);
++		if (moved < 0) {
++			return -1;
++		}
++	}
++	/* the status stage goes the other way */
++	if (transaction(d, 0, length == 0 || !in, kTypeControl, kPidData1, 0, 0, d->packetSize0) < 0) {
++		return -1;
++	}
++	return min(moved, (int)length);
++}
++
++/* a device was reset and answers at address 0 */
++void
++BCM2711USB::addDevice(int parent, int port, bool lowSpeed)
++{
++	int n;
++
++	for (n = 0; n < kDevicesMax && devices[n].used; n++) {
++	}
++	if (n == kDevicesMax) {
++		IOLog("BCM2711 USB: too many devices\n");
++		return;
++	}
++	USBDeviceState *d = &devices[n];
++	bzero(d, sizeof(*d));
++	d->used = true;
++	d->lowSpeed = lowSpeed;
++	d->parent = parent;
++	d->port = port;
++	d->packetSize0 = 8;
++
++	const uint8_t *data = buffer + 64;
++	if (control(d, 0x80, kGetDescriptor, kDescDevice << 8, 0, 8) < 8) {
++		goto fail;
++	}
++	d->packetSize0 = data[7];
++	if (d->packetSize0 != 8 && d->packetSize0 != 16 && d->packetSize0 != 32 && d->packetSize0 != 64) {
++		goto fail;
++	}
++	if (control(d, 0x00, kSetAddress, (uint16_t)(n + 1), 0, 0) < 0) {
++		goto fail;
++	}
++	d->address = (uint8_t)(n + 1);
++	IOSleep(10);
++	if (control(d, 0x80, kGetDescriptor, kDescDevice << 8, 0, 18) < 18) {
++		goto fail;
++	}
++	{
++		const uint16_t vendor = (uint16_t)(data[8] | data[9] << 8), product = (uint16_t)(data[10] | data[11] << 8);
++		IOLog("BCM2711 USB: device %u, %04x:%04x, class %u, %s speed\n", d->address, vendor, product, data[4],
++		    lowSpeed ? "low" : "full");
++		configure(d, vendor, product);
++	}
++	return;
++fail:
++	IOLog("BCM2711 USB: a device does not answer\n");
++	d->used = false;
++}
++
++void
++BCM2711USB::configure(USBDeviceState *d, uint16_t vendor, uint16_t product)
++{
++	enum { kConfigurationMax = 512 };
++	uint8_t copy[kConfigurationMax];
++	const uint8_t *data = buffer + 64;
++	const uint8_t *current = NULL;  /* the interface descriptor we are in */
++	bool taken = false;
++
++	if (control(d, 0x80, kGetDescriptor, kDescConfiguration << 8, 0, 9) < 9) {
++		return;
++	}
++	const int total = min((int)(data[2] | data[3] << 8), (int)kConfigurationMax);
++	const uint8_t value = data[5];
++	if (total < 9 || control(d, 0x80, kGetDescriptor, kDescConfiguration << 8, 0, (uint16_t)total) < total) {
++		return;
++	}
++	memcpy(copy, data, (size_t)total);
++	if (control(d, 0x00, kSetConfiguration, value, 0, 0) < 0) {
++		return;
++	}
++
++	for (int i = 0; i + 2 <= total && copy[i] >= 2 && i + copy[i] <= total; i += copy[i]) {
++		const uint8_t *desc = copy + i;
++		if (desc[1] == kDescInterface && desc[0] >= 9) {
++			current = desc[3] == 0 ? desc : NULL;   /* no alternate settings */
++			taken = false;
++			if (current != NULL && current[5] == kClassHub && !d->hub &&
++			    control(d, 0xa0, kGetDescriptor, kDescHub << 8, 0, 8) >= 7) {
++				d->hub = true;
++				d->ports = min(data[2], (uint8_t)15);
++				for (uint16_t p = 1; p <= d->ports; p++) {
++					control(d, 0x23, kSetFeature, kHubPortPower, p, 0);
++				}
++				IOSleep(100);
++			}
++		} else if (desc[1] == kDescEndpoint && desc[0] >= 7 && current != NULL && !taken &&
++		    current[5] == kClassHID && current[6] == 1 &&       /* offers boot reports */
++		    (current[7] == kProtocolKeyboard || current[7] == kProtocolMouse) &&
++		    (desc[2] & 0x80) && (desc[3] & 3) == kTypeInterrupt) {
++			taken = true;
++			addFunction(d, current[2], current[7] == kProtocolKeyboard, desc, vendor, product);
++		}
++	}
++}
++
++void
++BCM2711USB::addFunction(USBDeviceState *d, uint8_t interface, bool keyboard, const uint8_t *endpoint, uint16_t vendor,
++    uint16_t product)
++{
++	const int packetSize = endpoint[4] | (endpoint[5] & 7) << 8;
++
++	if (d->functions == 2 || packetSize < 3 || packetSize > 64) {
++		return;
++	}
++	USBFunction *f = &d->function[d->functions];
++	bzero(f, sizeof(*f));
++	f->keyboard = keyboard;
++	f->interface = interface;
++	f->endpoint = endpoint[2] & 15;
++	f->packetSize = (uint8_t)packetSize;
++	f->interval = min(max((uint32_t)endpoint[6], (uint32_t)kPollMilliseconds), 32u);
++	if (control(d, 0x21, kSetProtocol, 0, interface, 0) < 0) {
++		return;
++	}
++	control(d, 0x21, kSetIdle, 0, interface, 0);    /* report changes only; mice may refuse */
++	f->service = IOHIDEventService::create(this, keyboard ? IOHIDEventService::kKeyboard : IOHIDEventService::kMouse,
++	    keyboard ? "USB Keyboard" : "USB Mouse", vendor, product, (uint32_t)d->address << 8 | interface,
++	    keyboard ? &BCM2711USB::ledChanged : NULL, f);
++	if (f->service != NULL) {
++		d->functions++;
++		IOLog("BCM2711 USB: %s on device %u\n", keyboard ? "keyboard" : "mouse", d->address);
++	}
++}
++
++void
++BCM2711USB::removeDevice(int index)
++{
++	USBDeviceState *d = &devices[index];
++
++	if (!d->used) {
++		return;
++	}
++	d->used = false;
++	for (int i = 0; i < kDevicesMax; i++) {
++		if (devices[i].used && devices[i].parent == index) {
++			removeDevice(i);
++		}
++	}
++	for (int i = 0; i < d->functions; i++) {
++		USBFunction *f = &d->function[i];
++		static const uint8_t nothing[8] = {};
++		if (f->keyboard) {
++			keyboardReport(f, nothing);     /* no key stays down */
++		} else {
++			mouseReport(f, nothing, 3);
++		}
++		f->service->detachLED();
++		f->service->terminate();
++		OSSafeReleaseNULL(f->service);
++	}
++	IOLog("BCM2711 USB: device %u is gone\n", d->address);
++}
++
++void
++BCM2711USB::pollHub(int index)
++{
++	USBDeviceState *hub = &devices[index];
++	const uint8_t *data = buffer + 64;
++
++	for (uint16_t p = 1; p <= hub->ports; p++) {
++		if (control(hub, 0xa3, kGetStatus, 0, p, 4) < 4) {
++			return;
++		}
++		const uint16_t changes = (uint16_t)(data[2] | data[3] << 8);
++		if (!(changes & 1)) {
++			continue;
++		}
++		control(hub, 0x23, kClearFeature, kHubChangeConnection, p, 0);
++		for (int i = 0; i < kDevicesMax; i++) {
++			if (devices[i].used && devices[i].parent == index && devices[i].port == p) {
++				removeDevice(i);
++			}
++		}
++		IOSleep(100);   /* let the plug settle */
++		if (control(hub, 0xa3, kGetStatus, 0, p, 4) < 4 || !(data[0] & 1)) {
++			continue;
++		}
++		control(hub, 0x23, kSetFeature, kHubPortReset, p, 0);
++		for (int i = 0; i < 20; i++) {
++			IOSleep(10);
++			if (control(hub, 0xa3, kGetStatus, 0, p, 4) == 4 && (data[2] & 0x10)) {
++				control(hub, 0x23, kClearFeature, kHubChangeReset, p, 0);
++				if (data[0] & 2) {
++					const bool lowSpeed = data[1] & 2;
++					IOSleep(20);
++					addDevice(index, p, lowSpeed);
++				}
++				break;
++			}
++		}
++	}
++}
++
++/* modifiers, 0, six keys that are down */
++void
++BCM2711USB::keyboardReport(USBFunction *f, const uint8_t *report)
++{
++	enum { kUsagePageKeyboard = 7, kUsageLeftControl = 0xe0, kFirstKey = 4 };
++	const uint8_t modifiers = report[0] ^ f->last[0];
++
++	if (report[2] == 1) {
++		return; /* "too many keys": the rest is not valid */
++	}
++	for (int i = 0; i < 8; i++) {
++		if (modifiers & (1u << i)) {
++			f->service->postKey(kUsagePageKeyboard, (uint16_t)(kUsageLeftControl + i), report[0] & (1u << i));
++		}
++	}
++	for (int i = 2; i < 8; i++) {
++		if (f->last[i] >= kFirstKey && memchr(report + 2, f->last[i], 6) == NULL) {
++			f->service->postKey(kUsagePageKeyboard, f->last[i], false);
++		}
++	}
++	for (int i = 2; i < 8; i++) {
++		if (report[i] >= kFirstKey && memchr(f->last + 2, report[i], 6) == NULL) {
++			f->service->postKey(kUsagePageKeyboard, report[i], true);
++		}
++	}
++	memcpy(f->last, report, 8);
++}
++
++/* buttons, dx, dy, and from most mice the wheel */
++void
++BCM2711USB::mouseReport(USBFunction *f, const uint8_t *report, int length)
++{
++	f->service->postMouse((int8_t)report[1], (int8_t)report[2], length >= 4 ? (int8_t)report[3] : 0, report[0] & 7);
++}
++
++void
++BCM2711USB::ledChanged(void *context, uint32_t usage, bool on)
++{
++	USBFunction *f = (USBFunction *)context;
++
++	if (usage >= 1 && usage <= 5) { /* num lock, caps lock, ...: bits 0 to 4 of the report */
++		if (on) {
++			OSBitOrAtomic(1u << (usage - 1), &f->ledsWanted);
++		} else {
++			OSBitAndAtomic(~(1u << (usage - 1)), &f->ledsWanted);
++		}
++	}
++}
++
++void
++BCM2711USB::pollFunction(USBDeviceState *d, USBFunction *f, uint64_t now)
++{
++	uint8_t report[64] = {};
++	const uint32_t leds = f->ledsWanted;
++
++	if (leds != f->ledsSet) {
++		f->ledsSet = leds;
++		buffer[64] = (uint8_t)leds;
++		control(d, 0x21, kSetReport, 2 << 8, f->interface, 1);
++	}
++	if (now < f->due) {
++		return;
++	}
++	f->due = now + f->interval;
++	const int length = transaction(d, f->endpoint, true, kTypeInterrupt, f->dataToggle ? kPidData1 : kPidData0, 64,
++	    f->packetSize, f->packetSize);
++	if (length < 0) {
++		/* gone, or halted: try to clear that, and give up after a while */
++		if (++f->failures % 10 == 0 && f->failures < kFailuresMax) {
++			control(d, 0x02, kClearFeature, 0, (uint16_t)(0x80 | f->endpoint), 0);
++			f->dataToggle = false;
++		}
++		if (f->failures >= kFailuresMax) {
++			f->due = now + 1000;
++		}
++		return;
++	}
++	f->failures = 0;
++	if (length == 0) {
++		return;
++	}
++	f->dataToggle = !f->dataToggle;
++	memcpy(report, buffer + 64, (size_t)min(length, (int)sizeof(report)));
++	if (f->keyboard && length >= 8) {
++		keyboardReport(f, report);
++	} else if (!f->keyboard && length >= 3) {
++		mouseReport(f, report, length);
++	}
++}
++
++void
++BCM2711USB::run(void)
++{
++	bool connected = false;
++
++	if (!resetController()) {
++		IOLog("BCM2711 USB: the controller does not reset\n");
++		return;         /* ends the thread */
++	}
++	IOLog("BCM2711 USB: DWC2 controller, polled every %d ms\n", kPollMilliseconds);
++	for (;;) {
++		const uint32_t port = rd(HPRT0);
++		const bool present = port & HPRT0_CONNECTED;
++
++		if (port & HPRT0_CONNCHANGE) {
++			wr(HPRT0, (port & ~HPRT0_W1C) | HPRT0_CONNCHANGE);
++		}
++		if (connected && (!present || (port & HPRT0_CONNCHANGE))) {
++			for (int i = 0; i < kDevicesMax; i++) {
++				if (devices[i].used && devices[i].parent < 0) {
++					removeDevice(i);
++				}
++			}
++			connected = false;
++		}
++		if (!connected && present) {
++			connected = true;
++			IOSleep(100);
++			wr(HPRT0, (rd(HPRT0) & ~HPRT0_W1C) | HPRT0_RESET);
++			IOSleep(60);
++			wr(HPRT0, rd(HPRT0) & ~(HPRT0_W1C | HPRT0_RESET));
++			IOSleep(30);
++			const uint32_t now = rd(HPRT0);
++			wr(HPRT0, (now & ~HPRT0_W1C) | HPRT0_CONNCHANGE);
++			if (now & HPRT0_ENABLED) {
++				addDevice(-1, 0, (now >> 17 & 3) == 2);
++			}
++		}
++
++		const uint64_t now = milliseconds();
++		if (now >= hubsDue) {
++			hubsDue = now + kHubMilliseconds;
++			for (int i = 0; i < kDevicesMax; i++) {
++				if (devices[i].used && devices[i].hub) {
++					pollHub(i);
++				}
++			}
++		}
++		for (int i = 0; i < kDevicesMax; i++) {
++			for (int k = 0; devices[i].used && k < devices[i].functions; k++) {
++				pollFunction(&devices[i], &devices[i].function[k], now);
++			}
++		}
++		IOSleep(connected ? kPollMilliseconds : kHubMilliseconds);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -72,6 +72,12 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = BCM2837Pointer;"
+     "   },"
+     "   {"
++    "     'IOClass'         = BCM2711USB;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'brcm,bcm2708-usb';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOResourceMatch' = IOKit;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,3 +19,5 @@ iokit/Kernel/arm/BCM2711Entitlements.cpp                          optional iokit
+ iokit/Kernel/arm/BCM2711IOSurface.cpp                             optional iokitcpp
+ iokit/Kernel/arm/BCM2711Display.cpp                               optional iokitcpp
+ iokit/Kernel/arm/BCM2711HIDSystem.cpp                             optional iokitcpp
++iokit/Kernel/arm/BCM2711HIDEvents.cpp                             optional iokitcpp
++iokit/Kernel/arm/BCM2711USB.cpp                                   optional iokitcpp

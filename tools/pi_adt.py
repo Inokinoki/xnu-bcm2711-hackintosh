@@ -111,6 +111,20 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None, sip0=None):
     gic.prop('gic-dist-base', 0xFF841000)
     gic.prop('gic-cpu-base', 0xFF842000)
 
+    # DWC2 USB controller (BCM2711USB): QEMU's USB devices; on a real Pi 4 only the USB-C connector.
+    usb = root.child('usb')
+    usb.prop('name', 'usb')
+    usb.prop('compatible', 'brcm,bcm2708-usb')
+    usb.prop('usb-base', 0xFE980000)
+
+    # What macOS shows in "About This Mac": Apple's machines describe themselves in /product.
+    product = root.child('product')
+    product.prop('name', 'product')
+    product.prop('product-name', 'Raspberry Pi 4 Model B')
+    product.prop('product-description', 'Raspberry Pi 4 Model B')
+    product.prop('marketing-soc-name', 'Broadcom BCM2711')
+    product.prop('product-soc-name', 'Broadcom BCM2711')
+
     # BCM2835 system timer: first consumer of a GIC interrupt (BCM2711SysTimer).
     # GIC id = 96 + VideoCore IRQ 1 (match register 1), as in bcm2711.dtsi (GIC_SPI 0x41).
     timer = root.child('timer')
