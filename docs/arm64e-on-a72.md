@@ -214,8 +214,7 @@ keyboard work: clicks in the Dock and on the menu bar, typing and shortcuts in T
 - the `DidSee...` settings of `com.apple.SetupAssistant` for the account;
 - `pmset -a displaysleep 0`, so that the display stays on.
 
-TextEdit cannot open a file it is asked to open ("could not be opened"). Probably because it is a sandboxed app: macOS
-hands it a permission for the file, and the stand-in of 0064 cannot issue any. Not investigated.
+TextEdit opens and saves documents once the service `com.apple.FileCoordination` is enabled (`stage.py --graphics` does it).
 
 The first login takes about half an hour under emulation: `lsd` builds the account's application database.
 

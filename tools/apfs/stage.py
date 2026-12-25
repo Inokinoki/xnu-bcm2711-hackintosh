@@ -38,7 +38,8 @@ com.apple.coreservices.appleevents com.apple.fontservicesd com.apple.FontWorker 
 com.apple.iconservices.iconservicesagent com.apple.colorsyncd com.apple.displaypolicyd com.apple.corebrightnessd
 com.apple.backlightd com.apple.UserNotificationCenter com.apple.sessionlogoutd com.apple.systemstatusd
 com.apple.mobilegestalt.xpc com.apple.audio.systemsoundserverd com.apple.sysmond com.apple.diagnosticd
-com.apple.diskmanagementd'''.split())  # without diskmanagementd authd throws its database away at every start
+com.apple.diskmanagementd com.apple.FileCoordination'''.split())
+# without diskmanagementd authd throws its database away at every start; without FileCoordination apps open no documents
 CRYPTEX = 'System/Volumes/Preboot/Cryptexes/OS'
 CACHE = 'System/Library/dyld'
 
