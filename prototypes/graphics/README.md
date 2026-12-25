@@ -13,10 +13,14 @@ turn them into patches under `xnu/patches-8796.141.3/`. Nothing here has run on 
 | `sbx.cpp`, `sent.cpp` | "Sandbox" and "Quarantine" policies for a system where nothing is sandboxed; `security.mac.sandbox.sentinel` |
 | `qemu/dev-qemu.diff` | Development QEMU: LSE/PAC/... executed directly, two snapshot fixes. About 10 times faster |
 
-## Known problem
+## Status
 
-`WindowServer` crashes about a minute after the login screen appears (`WSCAWindowBacking::PopulateFlattenedContent`,
-a null pointer, in the periodic `preemptive_work_callback`) and the login starts again.
+The login screen stays up (watched for 12 minutes, same `WindowServer` process) and shows the password field. There is
+no keyboard or mouse driver yet, so nobody can log in.
+
+`fb.cpp` copies each presented frame into the buffer it replaces. `WindowServer` alternates between two buffers and
+redraws only what changed; without the copy every other frame showed mostly grey. Why the changed areas of the previous
+frame are not redrawn or copied by `WindowServer` itself is not known.
 
 ## What else was needed
 
@@ -34,8 +38,11 @@ displays there and otherwise finds none.
 
 Userland:
 
-- One instruction of SkyLight, changed in memory: `WSSystemCanCompositeWithMetal` aborts after 30 s without a GPU.
+- One instruction of SkyLight (WindowServer), changed in memory: `WSSystemCanCompositeWithMetal` aborts after 30 s without a GPU.
   At 0x18541abc4 (unslid, 22G74) `mov x0, #0` becomes `b 0x18541ac00`; SkyLight then uses its own software compositor.
+- A second one: `WSCAWindowBacking::UpdateFlatteningIfNeeded`, at 0x1852eb2f8 `tbnz w8, #0, ...` becomes
+  `b 0x1852eb334`, so windows are never flattened. Without it `WindowServer` crashes about a minute after the login
+  screen appears (null pointer in `PopulateFlattenedContent`).
 - `defaults write /Library/Preferences/.GlobalPreferences CAEnableIOSurfaceCompression -bool NO` (Apple's own switch);
   otherwise Core Animation creates surfaces in a format only Apple GPUs read.
 - `/var/db/.AppleSetupDone`, otherwise `loginwindow` starts the Language Chooser of a new Mac.

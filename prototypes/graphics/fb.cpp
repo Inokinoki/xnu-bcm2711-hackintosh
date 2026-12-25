@@ -64,7 +64,15 @@ IOReturn IOMobileFramebuffer::swap(const uint8_t *s, uint32_t n) {
 		for (uint32_t y = 0; y < rows; y++) memcpy(px + (size_t)y * bpr, q + (size_t)y * f->info.bpr, cols);
 	} else PILOG("IOMFB: cannot show surface %u (bpe %u)", id, f->info.bpe);
 	OSIncrementAtomic((SInt32 *)&f->sh->use[0]);
-	IOSurface *old = shown; shown = f; IOLockUnlock(lk);
+	IOSurface *old = shown; shown = f;
+	/* Partial redraws assume that the next buffer holds the previous frame; bring the retired one up to date. */
+	if (old && old != f && b && f->info.bpe == 4 && old->info.bpe == 4 && old->info.bpr == f->info.bpr && old->info.height == f->info.height && old->info.width == f->info.width) {
+		IOBufferMemoryDescriptor *ob = OSDynamicCast(IOBufferMemoryDescriptor, old->mem);
+		const uint64_t len = (uint64_t)f->info.bpr * f->info.height;
+		if (ob && f->info.offset + len <= b->getLength() && old->info.offset + len <= ob->getLength())
+			memcpy((uint8_t *)ob->getBytesNoCopy() + old->info.offset, (const uint8_t *)b->getBytesNoCopy() + f->info.offset, len);
+	}
+	IOLockUnlock(lk);
 	if (old) { OSDecrementAtomic((SInt32 *)&old->sh->use[0]); old->release(); }
 	return kIOReturnSuccess;
 }
