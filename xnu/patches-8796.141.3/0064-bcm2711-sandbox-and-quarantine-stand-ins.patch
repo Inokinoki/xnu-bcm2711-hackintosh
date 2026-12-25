@@ -1,0 +1,294 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -383,6 +383,7 @@ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
+ bsd/kern/sweet_amfi.c			standard
++bsd/kern/a72_macos_policies.c		standard
+ 
+ # Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
+ bsd/sweet_hfs/core/BTree.c		optional bcm2837_hfs
+diff --git a/bsd/kern/a72_macos_policies.c b/bsd/kern/a72_macos_policies.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/a72_macos_policies.c
+@@ -0,0 +1,194 @@
++/*
++ * Stand-ins for Apple's closed Sandbox and Quarantine policies (a72_arm64e=1 only).
++ *
++ * macOS programs talk to both through __mac_syscall() and stop working, often with a hang or an abort, when nobody
++ * answers. NOTHING IS SANDBOXED AND NOTHING IS QUARANTINED: entering a sandbox succeeds without any effect, checks
++ * say "allowed", which is the truth, and marking a file as downloaded does nothing. The one thing really kept is
++ * which program is responsible for a process, because macOS asks for what it stored.
++ *
++ * Calls that are not listed fail as they do without the policy, and are logged once. The numbers and arguments were
++ * found by looking at how libsystem_sandbox and libquarantine of macOS 13.5 (22G74) use them.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <kern/locks.h>
++#include <kern/startup.h>
++#include <os/atomic_private.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <sys/systm.h>
++#include <security/mac_policy.h>
++
++extern bool a72_arm64e_enabled; /* sleh.c */
++
++static void
++log_once(const char *policy, struct proc *p, int call)
++{
++	static _Atomic uint64_t logged[6];
++
++	if (call < 0 || call >= 64 * 6) {
++		return;
++	}
++	if (!(os_atomic_or_orig(&logged[call / 64], 1ull << (call % 64), relaxed) & (1ull << (call % 64)))) {
++		printf("BCM2711 %s: call %d not supported (first from pid %d)\n", policy, call, proc_getpid(p));
++	}
++}
++
++static int
++a72_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
++{
++	static const char no_token[] = "invalid"; /* libsystem_sandbox's own word for "nothing to grant" */
++	uint64_t a[7], value;
++	int error;
++
++	switch (call) {
++	case 0:         /* apply a compiled profile */
++	case 1:         /* apply a named profile */
++	case 2:         /* sandbox_check(); the result in user space stays 0: allowed, not sandboxed */
++	case 3:         /* sandbox_note() */
++	case 7:         /* release an extension: permission to use a file */
++	case 8:         /* update an extension */
++	case 12:        /* may this client use that preference domain? */
++	case 21:        /* release a reference made by call 28 */
++	case 22:        /* is this profile built in? Yes: saves compiling it only to ignore it */
++	case 29:        /* user state items */
++	case 261:       /* storage class of a protected folder */
++		return 0;
++	case 5:         /* issue an extension: a[4] receives the token */
++		error = copyin(arg, a, sizeof(a));
++		return error ? error : copyout(no_token, a[4], sizeof(no_token));
++	case 6:         /* consume an extension: a[2] receives a handle */
++	case 28:        /* reference a client's sandbox: a[2] receives a handle, which must not be 0 */
++		error = copyin(arg, a, 3 * sizeof(a[0]));
++		value = call == 28;
++		return error ? error : copyout(&value, a[2], sizeof(value));
++	default:
++		log_once("sandbox", p, call);
++		return ENOPOLICY;
++	}
++}
++
++/* who is responsible for a process: the last RESPONSIBLE_MAX that were set */
++#define RESPONSIBLE_MAX 256
++static struct {
++	int pid, responsible;
++} responsible[RESPONSIBLE_MAX];
++static unsigned int responsible_next;
++static LCK_GRP_DECLARE(a72_policy_grp, "a72_policies");
++static LCK_MTX_DECLARE(responsible_lock, &a72_policy_grp);
++
++static int
++a72_quarantine_syscall(struct proc *p, int call, user_addr_t arg)
++{
++	uint64_t a[5], value, zero = 0;
++	int error, pid;
++
++	switch (call) {
++	case 80:        /* read a file's or a process's quarantine data: there is none */
++	case 82:
++	case 84:
++	case 85:
++	case 88:
++		return ENOATTR;
++	case 81:        /* set it */
++	case 83:
++	case 87:
++	case 89:
++	case 183:       /* responsibility bookkeeping without a result */
++	case 184:
++	case 185:
++	case 186:
++	case 187:
++		return 0;
++	case 180:       /* a[0]: pid; to a[1] and a[2] the responsible pid, to a[3] the length of its path (not kept) */
++		error = copyin(arg, a, sizeof(a));
++		if (error) {
++			return error;
++		}
++		pid = (int)a[0];
++		value = (uint32_t)pid; /* a process nobody spoke for is responsible for itself */
++		lck_mtx_lock(&responsible_lock);
++		for (unsigned int i = 0; i < RESPONSIBLE_MAX; i++) {
++			if (responsible[i].pid == pid && responsible[i].responsible != 0) {
++				value = (uint32_t)responsible[i].responsible;
++				break;
++			}
++		}
++		lck_mtx_unlock(&responsible_lock);
++		if (a[1] && (error = copyout(&value, a[1], sizeof(value)))) {
++			return error;
++		}
++		if (a[2] && (error = copyout(&value, a[2], sizeof(value)))) {
++			return error;
++		}
++		return a[3] ? copyout(&zero, a[3], sizeof(zero)) : 0;
++	case 181: {     /* a[0]: pid or 0 for the caller, a[1]: the pid responsible for it */
++		unsigned int i;
++
++		error = copyin(arg, a, 2 * sizeof(a[0]));
++		if (error) {
++			return error;
++		}
++		pid = a[0] ? (int)a[0] : proc_getpid(p);
++		lck_mtx_lock(&responsible_lock);
++		for (i = 0; i < RESPONSIBLE_MAX && responsible[i].pid != pid; i++) {
++		}
++		if (i == RESPONSIBLE_MAX) {
++			i = responsible_next++ % RESPONSIBLE_MAX;
++		}
++		responsible[i].pid = pid;
++		responsible[i].responsible = (int)a[1];
++		lck_mtx_unlock(&responsible_lock);
++		return 0;
++	}
++	default:
++		log_once("quarantine", p, call);
++		return ENOPOLICY;
++	}
++}
++
++static const struct mac_policy_ops sandbox_ops = {
++	.mpo_policy_syscall = a72_sandbox_syscall,
++};
++static struct mac_policy_conf sandbox_conf = {
++	.mpc_name = "Sandbox",
++	.mpc_fullname = "Sandbox stand-in (nothing is sandboxed)",
++	.mpc_ops = &sandbox_ops,
++};
++static const struct mac_policy_ops quarantine_ops = {
++	.mpo_policy_syscall = a72_quarantine_syscall,
++};
++static struct mac_policy_conf quarantine_conf = {
++	.mpc_name = "Quarantine",
++	.mpc_fullname = "Quarantine stand-in (nothing is quarantined)",
++	.mpc_ops = &quarantine_ops,
++};
++static mac_policy_handle_t sandbox_handle, quarantine_handle;
++
++/* libsystem_sandbox appends this to the names of temporary files; securityd fails without it */
++static char sentinel[] = ".sb-00002711";
++SYSCTL_DECL(_security_mac);
++SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "Sandbox stand-in");
++
++static int
++sentinel_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	return a72_arm64e_enabled ? SYSCTL_OUT(req, sentinel, sizeof(sentinel)) : ENOENT;
++}
++SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, sentinel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sentinel_sysctl, "A", "");
++
++__startup_func
++static void
++a72_macos_policies_register(void)
++{
++	if (a72_arm64e_enabled) {
++		mac_policy_register(&quarantine_conf, &quarantine_handle, NULL);
++		mac_policy_register(&sandbox_conf, &sandbox_handle, NULL);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, a72_macos_policies_register);
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/bsd/kern/kern_resource.c b/bsd/kern/kern_resource.c
+--- a/bsd/kern/kern_resource.c
++++ b/bsd/kern/kern_resource.c
+@@ -2397,7 +2397,6 @@ out:
+ 	return error;
+ }
+ 
+-extern bool a72_arm64e_enabled; /* sleh.c */
+ #define ALLOW_LOW_SPACE_WRITES_ENTITLEMENT \
+ 	"com.apple.private.vfs.allow-low-space-writes"
+ static int
+@@ -2425,8 +2424,7 @@ iopolicysys_vfs_allow_lowspace_writes(struct proc *p, int cmd, int scope,
+ 		break;
+ 	}
+ 
+-	/* a72_arm64e=1: Apple's daemons quit without it, and this kernel cannot read their entitlements */
+-	if (!a72_arm64e_enabled && !IOCurrentTaskHasEntitlement(ALLOW_LOW_SPACE_WRITES_ENTITLEMENT)) {
++	if (!IOCurrentTaskHasEntitlement(ALLOW_LOW_SPACE_WRITES_ENTITLEMENT)) {
+ 		error = EPERM;
+ 		goto out;
+ 	}
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -106,7 +106,6 @@
+ #endif
+ 
+ #include <libkern/section_keywords.h>
+-#include <os/atomic_private.h>
+ 
+ /*
+  * define MB_DEBUG to display run-time debugging information
+@@ -1549,37 +1548,6 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+ 	return error;
+ }
+ 
+-#if defined(__arm64__)
+-extern bool a72_arm64e_enabled; /* sleh.c */
+-
+-/*
+- * a72_arm64e=1: a stand-in for Apple's closed Sandbox policy, so that daemons which quit when they cannot enter
+- * their sandbox get further. NOTHING IS SANDBOXED: entering a sandbox succeeds without any effect, and checks say
+- * "allowed", which is the truth. Calls that return data fail as they do without the policy, and are logged once.
+- */
+-static int
+-a72_sandbox_syscall(struct proc *p, int call)
+-{
+-	static _Atomic uint64_t logged[2];
+-
+-	switch (call) {
+-	case 0:         /* apply a compiled profile */
+-	case 1:         /* apply a named profile */
+-	case 2:         /* sandbox_check(); the result in user space stays 0: allowed, not sandboxed */
+-	case 22:        /* is this profile built in? Yes: saves compiling it only to ignore it */
+-		return 0;
+-	default:
+-		if (call >= 0 && call < 128) {
+-			uint64_t bit = 1ull << (call % 64);
+-			if (!(os_atomic_or_orig(&logged[call / 64], bit, relaxed) & bit)) {
+-				printf("BCM2711 sandbox: call %d not supported (first from pid %d)\n", call, proc_getpid(p));
+-			}
+-		}
+-		return ENOPOLICY;
+-	}
+-}
+-#endif /* __arm64__ */
+-
+ /*
+  * __mac_syscall: Perform a MAC policy system call
+  *
+@@ -1648,13 +1616,6 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 		mac_policy_list_unbusy();
+ 	}
+ 
+-#if defined(__arm64__)
+-	/* no policy of that name (one that returned ENOPOLICY itself would not be called Sandbox here) */
+-	if (error == ENOPOLICY && a72_arm64e_enabled && strcmp(target, "Sandbox") == 0) {
+-		error = a72_sandbox_syscall(p, uap->call);
+-	}
+-#endif /* __arm64__ */
+-
+ done:
+ 	return error;
+ }

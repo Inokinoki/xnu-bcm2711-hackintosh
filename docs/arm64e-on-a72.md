@@ -131,8 +131,8 @@ With all 383 services enabled the restarts swamp the machine, so `stage.py` enab
 | `opendirectoryd` (SIGSYS) | its SystemCache module calls `identitysvc()`, not configured | patch 0062 |
 | `securityd` (SIGABRT, once) | not investigated | |
 
-0060 to 0062 are **not built yet**. 0060 and 0061 were tried by changing the 0059 kernel binary: all of the services above but the
-last two stay up and `login:` appears. `dscl` still fails, and nobody has logged in.
+0059 to 0062 are built (CI run 51682861889) and booted; the services above stay up and `login:` appears. 0063 to 0065 (next
+section) replace the stand-ins of 0060: entitlements now come from the signatures, so its low-space exception is gone.
 
 `auearlyboot` cannot enter its sandbox (no Sandbox kext) and `launchctl list` dies of SIGPIPE; the boot goes on.
 
@@ -154,11 +154,52 @@ the card, use a 256 MiB image).
   executable `/etc/rc.server` runs as a boot task, handy to look around with `ps`.
 - It is slow: about 8 minutes to the end of early boot with the whole volume.
 
+## The login screen
+
+Apple's own login screen (`logind`, `loginwindow`, `SecurityAgent`, `WindowServer`) appears on QEMU `raspi4b` with patches
+0063 to 0065. No GPU: SkyLight's software compositor draws. No input devices yet, so nobody can log in.
+
+**How far this is tested:** 0063 to 0065 have **not been through CI**. Their source files were compiled with clang on Linux
+and linked into the kernel binary of CI run 51682861889, which then booted to the login screen. That does not test the
+changes to `security/mac_base.c` and `bsd/kern/kern_resource.c`, nor the build itself. The development QEMU in
+`prototypes/graphics/qemu/` ran the arm64e instructions directly; with the kernel's emulation (stock QEMU) the login
+screen never finished loading. A real Pi was not tried.
+
+```
+tools/apfs/stage.py --graphics system system.json cryptex cryptex.json stage meta.json
+tools/apfs/patch_skylight.py stage/System/Library/dyld/dyld_shared_cache_arm64e     # your own copy; --undo reverts it
+```
+
+then as above. The test disk had these services and settings made by hand; an image made with `--graphics` was not booted.
+Two more things were done on it: a user account, and the wallpaper `/System/Library/CoreServices/DefaultDesktop.heic`
+replaced by a small version (decoding the 6016x6016 original did not finish under emulation).
+
+| Patch | What | What it does **not** do |
+|---|---|---|
+| 0063 | signatures count as signed, the platform flag and entitlements are read from them, `PRIV_WORK_INTERVAL` goes by its entitlement | **Nothing checks who signed: any program can claim to be Apple's and give itself any entitlement** |
+| 0064 | "Sandbox" and "Quarantine" policies that answer macOS's calls, `security.mac.sandbox.sentinel` | nothing is sandboxed or quarantined |
+| 0065 | `IOSurfaceRoot`, `IOMobileFramebuffer`, `IOHIDSystem` | no GPU, no input; any program can look at any window |
+
+All three do nothing without `a72_arm64e=1`.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `WindowServer` quits after 30 s | no Metal device | `patch_skylight.py`, first change |
+| `WindowServer` crashes about a minute after the login screen appears | null pointer in `WSCAWindowBacking::PopulateFlattenedContent` | `patch_skylight.py`, second change |
+| every other frame mostly grey | `WindowServer` redraws only changes, into two surfaces in turn; why it does not copy the rest is not known | 0065 copies each frame to the other surface |
+| no display found | IOMobileFramebuffer.framework counts `display-subsystem` nodes under `arm-io` | `disp0` in `tools/pi_adt.py` |
+| surfaces in a compressed format | Core Animation's default on arm64e | `CAEnableIOSurfaceCompression` = NO (`stage.py`) |
+| language chooser instead of the login screen | a new Mac | `/var/db/.AppleSetupDone` (`stage.py`) |
+| administrator dialog instead of the login screen | `authd` cannot ask `diskmanagementd`, resets its database at every start, and the login request comes meanwhile | enable `com.apple.diskmanagementd` (`stage.py`) |
+| no login screen on the second boot | Apple's `dirs_cleaner` fails on HFS+ with "Invalid argument", so `/var/run/*.didRunThisBoot` stays | `rc.server` empties `/var/run` and `/tmp` |
+| "Unapproved caller" from `SecurityAgent` | it wants callers with the platform flag | 0063 |
+| `securityd` fails, then `trustd` and signature checks hang | no `security.mac.sandbox.sentinel` | 0064 |
+| `lsd` rebuilds its database for every client | `rootless_mkdir_datavault()` (Sandbox call 261) failed when it started, which it remembers | 0064 |
+
 ## Not done
 
 1. Real hardware.
-2. Build and boot 0060 to 0062, log in, then more of the daemons.
+2. Keyboard and mouse for the login screen (USB, or QEMU input first).
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
-5. The macOS desktop needs much more than CPU instructions: WindowServer and a GPU driver, `launchd` and XPC, and
-   the closed kernel extensions those expect.
+5. The macOS desktop after logging in: not tried.

@@ -95,6 +95,11 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None, sip0=None):
     arm_io.prop('name', 'arm-io')
     arm_io.prop('device_type', 'arm-io')
     arm_io.prop('ranges', struct.pack('<3Q', 0x0, BCM283X_PERIPH_BASE, BCM283X_PERIPH_SIZE))
+    # IOMobileFramebuffer.framework counts the displays here; without one WindowServer finds none
+    # (the driver is iokit/Kernel/arm/BCM2711Display.cpp, which does not use the node).
+    disp0 = arm_io.child('disp0')
+    disp0.prop('name', 'disp0')
+    disp0.prop('device_type', 'display-subsystem')
 
     # GIC-400: the BCM2711GIC driver reads the two base addresses (outside arm-io's ranges).
     gic = root.child('gic')

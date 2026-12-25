@@ -1,0 +1,1638 @@
+diff --git a/iokit/Kernel/arm/BCM2711Display.cpp b/iokit/Kernel/arm/BCM2711Display.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711Display.cpp
+@@ -0,0 +1,397 @@
++/*
++ * IOMobileFramebuffer for the Raspberry Pi 4 (BCM2711), a72_arm64e=1 only.
++ *
++ * WindowServer of macOS 13.5 (22G74) shows its frames through IOMobileFramebuffer.framework; this is the service
++ * behind it. The firmware's framebuffer is the only display: a presented surface is copied to it. Vertical sync is
++ * a 30 Hz timer. No GPU, no scaling, no cursor plane, one layer.
++ *
++ * The framework also counts "display-subsystem" nodes under arm-io in the device tree: tools/pi_adt.py adds one.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "BCM2711IOSurface.h"
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <kern/clock.h>
++#include <kern/thread_call.h>
++#include <pexpert/pexpert.h>
++
++extern "C" {
++/* osfmk/console/serial_console.c: nonzero while the console is mirrored on the framebuffer */
++extern int bcm2837_fb_console_mirror;
++}
++
++enum {
++	kFrameMilliseconds = 33,
++	kNotifications     = 8,
++	kNotifyVSync       = 5,
++};
++
++/* what a client passes to present a frame (0x468 bytes); only these fields are used */
++struct SwapRequest {
++	uint32_t x000[20];
++	uint32_t swapID;
++	uint32_t surfaceID[4];
++	uint32_t x064[257];
++};
++static_assert(sizeof(SwapRequest) == 0x468 && __offsetof(SwapRequest, surfaceID) == 0x54, "swap layout");
++
++class IOMobileFramebuffer : public IOService {
++	OSDeclareDefaultStructors(IOMobileFramebuffer);
++
++	IOMemoryMap *map = NULL;
++	uint8_t     *screen = NULL;
++	uint32_t     rowBytes = 0;
++	IOLock      *lock = NULL;
++	IOSurface   *shown = NULL;      /* under lock */
++
++public:
++	uint32_t        width = 0, height = 0;
++	volatile SInt32 swapID = 0;
++
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn present(const SwapRequest *request);
++};
++
++class IOMobileFramebufferUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
++
++	IOMobileFramebuffer *display = NULL;
++	IOLock              *clientLock = NULL;       /* for the notifications */
++	mach_port_t          port[kNotifications];
++	OSAsyncReference64   reference[kNotifications];
++	bool                 enabled[kNotifications];
++	thread_call_t        timer = NULL;
++	bool                 stopped = false;
++
++	static void vsync(void *self, void *);
++	void armTimer(void);
++	void stopTimer(void);
++	IOReturn enableNotification(const uint64_t *scalars);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOService *getService(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *ref) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
++OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
++
++bool
++IOMobileFramebuffer::start(IOService *provider)
++{
++	PE_Video video;
++
++	if (!a72_arm64e_enabled || PE_current_console(&video) != 0 || (video.v_baseAddr & ~3UL) == 0 ||
++	    video.v_width == 0 || video.v_height == 0 || video.v_rowBytes < video.v_width * 4 || video.v_depth != 32) {
++		return false;   /* no framebuffer from the loader, or not one of 32 bits */
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	width = (uint32_t)video.v_width;
++	height = (uint32_t)video.v_height;
++	rowBytes = (uint32_t)video.v_rowBytes;
++	lock = IOLockAlloc();
++
++	IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
++		(IOPhysicalAddress)(video.v_baseAddr & ~3UL), (IOByteCount)height * rowBytes, kIODirectionInOut);
++	if (memory != NULL) {
++		map = memory->map(kIOMapWriteCombineCache); /* keeps the descriptor */
++		memory->release();
++	}
++	if (map == NULL || lock == NULL) {
++		return false;
++	}
++	screen = (uint8_t *)map->getVirtualAddress();
++	setName("IOMobileFramebuffer");
++	registerService();
++	IOLog("BCM2711 display: %ux%u for WindowServer\n", width, height);
++	return true;
++}
++
++IOReturn
++IOMobileFramebuffer::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	enum { kTypeUnknown3 = 3 };     /* tried by one framework, which copes without it */
++	IOMobileFramebufferUserClient *client;
++
++	if (type == kTypeUnknown3) {
++		return kIOReturnUnsupported;
++	}
++	client = OSTypeAlloc(IOMobileFramebufferUserClient);
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnBadArgument;
++	}
++	if (!client->attach(this) || !client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++/* brightness and the like: accepted, without an effect */
++IOReturn
++IOMobileFramebuffer::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++/* copy the surface to the screen; it stays "in use" until the next one replaces it */
++IOReturn
++IOMobileFramebuffer::present(const SwapRequest *request)
++{
++	IOSurface *s = NULL;
++
++	for (int i = 0; i < 4 && s == NULL; i++) {
++		if (request->surfaceID[i] != 0) {
++			s = IOSurface::find(request->surfaceID[i]);
++		}
++	}
++	if (s == NULL) {
++		return kIOReturnSuccess; /* a change without a new picture */
++	}
++
++	const IOSurfaceRecord *r = &s->record;
++	const uint32_t rows = min(height, r->height), columns = min(width, r->width);
++	const uint64_t frame = (uint64_t)r->bytesPerRow * r->height;
++	const uint8_t *from = r->bytesPerElement == 4 && r->bytesPerRow / 4 >= columns ? s->pixels(frame) : NULL;
++	if (from == NULL) {
++		s->unuse();
++		return kIOReturnUnsupported;
++	}
++
++	IOLockLock(lock);
++	bcm2837_fb_console_mirror = 0;
++	for (uint32_t y = 0; y < rows; y++) {
++		memcpy(screen + (size_t)y * rowBytes, from + (size_t)y * r->bytesPerRow, columns * 4);
++	}
++	OSIncrementAtomic(&s->shared->useCount[0]);
++	IOSurface *old = shown;
++	shown = s;
++
++	/*
++	 * WindowServer takes turns with two surfaces and redraws only what changed since the last frame, without
++	 * copying the rest. Bring the surface it draws into next up to date while nobody uses it.
++	 */
++	if (old != NULL && old != s && old->record.bytesPerElement == 4 && old->record.width == r->width &&
++	    old->record.height == r->height && old->record.bytesPerRow == r->bytesPerRow) {
++		uint8_t *to = old->pixels(frame);
++		if (to != NULL) {
++			memcpy(to, from, frame);
++		}
++	}
++	IOLockUnlock(lock);
++
++	if (old != NULL) {
++		OSDecrementAtomic(&old->shared->useCount[0]);
++		old->unuse();
++	}
++	return kIOReturnSuccess;
++}
++
++bool
++IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	bzero(port, sizeof(port));
++	bzero(enabled, sizeof(enabled));
++	clientLock = IOLockAlloc();
++	timer = thread_call_allocate(&IOMobileFramebufferUserClient::vsync, this);
++	return clientLock != NULL && timer != NULL && IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++bool
++IOMobileFramebufferUserClient::start(IOService *provider)
++{
++	display = OSDynamicCast(IOMobileFramebuffer, provider);
++	return display != NULL && IOUserClient::start(provider);
++}
++
++void
++IOMobileFramebufferUserClient::stopTimer(void)
++{
++	IOLockLock(clientLock);
++	stopped = true;          /* from here on nobody arms the timer */
++	IOLockUnlock(clientLock);
++	thread_call_cancel_wait(timer);
++}
++
++void
++IOMobileFramebufferUserClient::free(void)
++{
++	if (timer != NULL) {
++		if (clientLock != NULL) {
++			stopTimer();
++		}
++		thread_call_free(timer);
++	}
++	for (int i = 0; i < kNotifications; i++) {
++		if (port[i] != MACH_PORT_NULL) {
++			releaseNotificationPort(port[i]);
++		}
++	}
++	if (clientLock != NULL) {
++		IOLockFree(clientLock);
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOMobileFramebufferUserClient::clientClose(void)
++{
++	stopTimer();
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOService *
++IOMobileFramebufferUserClient::getService(void)
++{
++	return display;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, __unused UInt32 refCon)
++{
++	mach_port_t old = newPort;
++
++	if (type < kNotifications) {
++		IOLockLock(clientLock);
++		old = port[type];
++		port[type] = newPort;
++		enabled[type] = false;
++		IOLockUnlock(clientLock);
++	}
++	if (old != MACH_PORT_NULL) {
++		releaseNotificationPort(old);
++	}
++	return type < kNotifications ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++/* call with the lock held */
++void
++IOMobileFramebufferUserClient::armTimer(void)
++{
++	uint64_t deadline;
++
++	if (!stopped) {
++		clock_interval_to_deadline(kFrameMilliseconds, kMillisecondScale, &deadline);
++		thread_call_enter_delayed(timer, deadline);
++	}
++}
++
++void
++IOMobileFramebufferUserClient::vsync(void *self, void *)
++{
++	IOMobileFramebufferUserClient *client = (IOMobileFramebufferUserClient *)self;
++	uint64_t period, now = mach_absolute_time();
++
++	clock_interval_to_absolutetime_interval(kFrameMilliseconds, kMillisecondScale, &period);
++	const uint64_t next = now + period;
++	/* 64-bit values travel as two halves: this frame, the next one, and the time between them */
++	io_user_reference_t args[6] = {
++		(uint32_t)now, now >> 32, (uint32_t)next, next >> 32, (uint32_t)period, period >> 32,
++	};
++
++	IOLockLock(client->clientLock);
++	if (!client->stopped && client->enabled[kNotifyVSync]) {
++		sendAsyncResult64(client->reference[kNotifyVSync], kIOReturnSuccess, args, 6);
++		client->armTimer();
++	}
++	IOLockUnlock(client->clientLock);
++}
++
++/* [callback or 0, context, type, ...] */
++IOReturn
++IOMobileFramebufferUserClient::enableNotification(const uint64_t *scalars)
++{
++	const uint64_t type = scalars[2];
++
++	if (type >= kNotifications) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(clientLock);
++	const bool before = enabled[type];
++	enabled[type] = scalars[0] != 0 && port[type] != MACH_PORT_NULL;
++	if (enabled[type]) {
++		setAsyncReference64(reference[type], port[type], scalars[0], scalars[1]);
++		if (type == kNotifyVSync && !before) {
++			armTimer();
++		}
++	}
++	IOLockUnlock(clientLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *ref)
++{
++	uint64_t *out = a->scalarOutput;
++	const uint32_t outCount = a->scalarOutputCount;
++
++	switch (selector) {
++	case 0x04:      /* begin a swap: a new number for it */
++		if (outCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		out[0] = (uint32_t)OSIncrementAtomic(&display->swapID) + 1;
++		return kIOReturnSuccess;
++	case 0x05:      /* end it: show the frame */
++		if (a->structureInput == NULL || a->structureInputSize != sizeof(SwapRequest)) {
++			return kIOReturnBadArgument;
++		}
++		return display->present((const SwapRequest *)a->structureInput);
++	case 0x08:      /* size in pixels */
++		if (outCount < 2) {
++			return kIOReturnBadArgument;
++		}
++		out[0] = display->width;
++		out[1] = display->height;
++		return kIOReturnSuccess;
++	case 0x1d: {    /* size in millimetres, as floats: 271 x 203 (the firmware does not tell) */
++		static const uint32_t size[2] = { 0x43878000, 0x434b0000 };
++		if (a->structureOutput == NULL || a->structureOutputSize < sizeof(size)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(a->structureOutput, size, sizeof(size));
++		a->structureOutputSize = sizeof(size);
++		return kIOReturnSuccess;
++	}
++	case 0x48:
++		return a->scalarInputCount < 3 ? kIOReturnBadArgument : enableNotification(a->scalarInput);
++	case 0x1c:      /* dots per inch */
++	case 0x12:
++	case 0x4d:      /* the time */
++	case 0x06: case 0x07: case 0x0c: case 0x0e: case 0x0f: case 0x13: case 0x14: case 0x16: case 0x17: case 0x21:
++	case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x37: case 0x39: case 0x44: case 0x45: case 0x4e:
++	case 0x51: case 0x52: case 0x54:
++		/* power, brightness, colour and the like: accepted, without an effect */
++		for (uint32_t i = 0; i < outCount; i++) {
++			out[i] = 0;
++		}
++		if (outCount > 0) {
++			out[0] = selector == 0x1c ? 96 : selector == 0x12 ? 1 : selector == 0x4d ? mach_absolute_time() : 0;
++		}
++		return kIOReturnSuccess;
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/Kernel/arm/BCM2711HIDSystem.cpp b/iokit/Kernel/arm/BCM2711HIDSystem.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711HIDSystem.cpp
+@@ -0,0 +1,261 @@
++/*
++ * IOHIDSystem for the Raspberry Pi 4 (BCM2711), a72_arm64e=1 only.
++ *
++ * WindowServer and the login window of macOS 13.5 wait for this service: they map its event memory and read the
++ * mouse and keyboard settings from it. THERE ARE NO INPUT DEVICES YET; no event is ever posted.
++ *
++ * The event memory follows IOKit/hidsystem/IOHIDShared.h of Apple's IOHIDFamily, which is not part of this build.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++
++extern "C" bool a72_arm64e_enabled; /* sleh.c */
++
++/* IOHIDShared.h, version 4 */
++enum {
++	kSharedVersion = 4,
++	kQueueLength   = 240,
++	kSharedBytes   = 32768,
++};
++struct EventElement {
++	uint32_t next;
++	uint8_t  x04[92];
++};
++struct EventGlobals {
++	uint8_t  x00[44];
++	uint32_t version, structSize;
++	uint8_t  x34[153];
++	uint8_t  waitCursorEnabled, globalWaitCursorEnabled;
++	uint8_t  xcf[5];
++	uint32_t head, tail, last;
++	EventElement queue[kQueueLength];
++};
++struct EventMemory {
++	uint32_t globalsOffset, x04;
++	EventGlobals globals;
++};
++static_assert(__offsetof(EventGlobals, version) == 44 && __offsetof(EventGlobals, waitCursorEnabled) == 205 &&
++    __offsetof(EventGlobals, head) == 212 && __offsetof(EventGlobals, queue) == 224 &&
++    sizeof(EventGlobals) == 23264 && __offsetof(EventMemory, globals) == 8, "IOHIDShared.h layout");
++
++class IOHIDSystem : public IOService {
++	OSDeclareDefaultStructors(IOHIDSystem);
++
++	bool addParameters(void);
++
++public:
++	IOBufferMemoryDescriptor *shared = NULL;
++
++	void resetSharedMemory(void);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++class IOHIDUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOHIDUserClient);
++
++	IOHIDSystem *system = NULL;
++	UInt32       clientType = 0;
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOService *getService(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOHIDSystem, IOService);
++OSDefineMetaClassAndStructors(IOHIDUserClient, IOUserClient);
++
++void
++IOHIDSystem::resetSharedMemory(void)
++{
++	EventMemory *m = (EventMemory *)shared->getBytesNoCopy();
++
++	bzero(m, kSharedBytes);
++	m->globalsOffset = __offsetof(EventMemory, globals);
++	m->globals.version = kSharedVersion;
++	m->globals.structSize = sizeof(EventGlobals);
++	m->globals.waitCursorEnabled = 1;
++	m->globals.globalWaitCursorEnabled = 1;
++	for (uint32_t i = 0; i < kQueueLength; i++) {
++		m->globals.queue[i].next = (i + 1) % kQueueLength;
++	}
++	m->globals.last = 0;
++	m->globals.head = m->globals.tail = 1;
++}
++
++/* the settings WindowServer reads, with the defaults of Apple's driver (times in nanoseconds) */
++bool
++IOHIDSystem::addParameters(void)
++{
++	static const struct {
++		const char *name;
++		uint64_t value;
++		uint32_t bits;
++	} numbers[] = {
++		{ "HIDWaitCursorFrameInterval", 33333333, 64 }, { "HIDAutoDimThreshold", 1800000000000, 64 },
++		{ "HIDAutoDimState", 1, 32 }, { "HIDAutoDimTime", 0, 64 }, { "HIDIdleTime", 0, 64 },
++		{ "HIDBrightness", 64, 32 }, { "HIDAutoDimBrightness", 16, 32 },
++		{ "HIDKeyRepeat", 83333333, 64 }, { "HIDInitialKeyRepeat", 416666666, 64 },
++		{ "HIDStickyKeysDisabled", 0, 32 }, { "HIDStickyKeysOn", 0, 32 },
++		{ "HIDStickyKeysShiftToggles", 0, 32 }, { "HIDMouseKeysOptionToggles", 0, 32 },
++		{ "HIDSlowKeysDelay", 0, 32 }, { "HIDF12EjectDelay", 250, 32 }, { "HIDMouseKeysOn", 0, 32 },
++		{ "HIDFKeyMode", 0, 32 }, { "HIDPointerAcceleration", 0xb000, 32 },
++		{ "HIDMouseAcceleration", 0xb000, 32 }, { "HIDScrollAcceleration", 0x5000, 32 },
++	};
++	static const uint64_t clickTime = 500000000;
++	static const uint16_t clickSpace[2] = { 5, 5 };
++	OSDictionary *d = OSDictionary::withCapacity(24);
++	OSData *data;
++
++	if (d == NULL) {
++		return false;
++	}
++	for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
++		OSNumber *n = OSNumber::withNumber(numbers[i].value, numbers[i].bits);
++		if (n != NULL) {
++			d->setObject(numbers[i].name, n);
++			n->release();
++		}
++	}
++	if ((data = OSData::withBytes(&clickTime, sizeof(clickTime))) != NULL) {
++		d->setObject("HIDClickTime", data);
++		data->release();
++	}
++	if ((data = OSData::withBytes(clickSpace, sizeof(clickSpace))) != NULL) {
++		d->setObject("HIDClickSpace", data);
++		data->release();
++	}
++	const bool ok = setProperty("HIDParameters", d);
++	d->release();
++	return ok && setProperty("HIDServiceSupport", kOSBooleanTrue) &&
++	       setProperty("HIDServiceGlobalModifiersUsage", 1ULL, 32);
++}
++
++bool
++IOHIDSystem::start(IOService *provider)
++{
++	if (!a72_arm64e_enabled || !IOService::start(provider)) {
++		return false;
++	}
++	static_assert(sizeof(EventMemory) <= kSharedBytes, "event memory");
++	shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared,
++	    kSharedBytes, PAGE_SIZE);
++	if (shared == NULL || !addParameters()) {
++		return false;
++	}
++	resetSharedMemory();
++	setName("IOHIDSystem");
++	registerService();
++	return true;
++}
++
++IOReturn
++IOHIDSystem::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	IOHIDUserClient *client = OSTypeAlloc(IOHIDUserClient);
++
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnBadArgument;
++	}
++	if (!client->attach(this) || !client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++bool
++IOHIDUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	clientType = type;
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++bool
++IOHIDUserClient::start(IOService *provider)
++{
++	system = OSDynamicCast(IOHIDSystem, provider);
++	return system != NULL && IOUserClient::start(provider);
++}
++
++IOReturn
++IOHIDUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOService *
++IOHIDUserClient::getService(void)
++{
++	return system;
++}
++
++/* nothing is ever sent */
++IOReturn
++IOHIDUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type, __unused UInt32 refCon)
++{
++	releaseNotificationPort(port);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (type != 0) {
++		return kIOReturnBadArgument;
++	}
++	system->shared->retain();
++	*options = 0;
++	*memory = system->shared;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDUserClient::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOHIDUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	enum { kServerClient = 0, kCreateSharedMemory = 0, kRegisterScreen = 10 };
++
++	/* settings and cursor calls: accepted, without an effect */
++	for (uint32_t i = 0; i < a->scalarOutputCount; i++) {
++		a->scalarOutput[i] = 0;
++	}
++	if (a->structureOutput != NULL) {
++		bzero(a->structureOutput, a->structureOutputSize);
++	}
++	if (clientType == kServerClient && selector == kCreateSharedMemory) {
++		system->resetSharedMemory();
++	}
++	if (clientType == kServerClient && selector == kRegisterScreen && a->scalarOutputCount > 0) {
++		a->scalarOutput[0] = 1;
++	}
++	return kIOReturnSuccess;
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/Kernel/arm/BCM2711IOSurface.cpp b/iokit/Kernel/arm/BCM2711IOSurface.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711IOSurface.cpp
+@@ -0,0 +1,841 @@
++/*
++ * IOSurfaceRoot for the Raspberry Pi 4 (BCM2711), a72_arm64e=1 only.
++ *
++ * Surfaces are pixel buffers that programs share: macOS draws every window into one. This is the service behind
++ * IOSurface.framework, enough for the software drawing of macOS 13.5 (22G74): plain memory, no GPU, no compressed
++ * formats. As nothing is sandboxed on this kernel, ANY PROGRAM CAN OPEN ANY SURFACE BY ITS NUMBER, that is, look
++ * at any window.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "BCM2711IOSurface.h"
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSSerialize.h>
++#include <libkern/c++/OSUnserialize.h>
++
++#pragma clang diagnostic ignored "-Wfour-char-constants" /* pixel formats */
++
++enum {
++	kMaxSurfaceSize = 512u << 20,
++	kMaxProperties  = 4u << 20,
++	kPlanesMax      = 4,
++};
++
++OSDefineMetaClassAndStructors(IOSurface, OSObject);
++
++IOLock *gIOSurfaceLock;
++static IOSurface *gSurfaces;
++static uint32_t gNextSurfaceID = 1;
++
++static uint32_t
++number(OSDictionary *d, const char *key, uint32_t otherwise)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, d->getObject(key));
++	return n ? n->unsigned32BitValue() : otherwise;
++}
++
++static uint64_t
++number64(OSDictionary *d, const char *key)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, d->getObject(key));
++	return n ? n->unsigned64BitValue() : 0;
++}
++
++/* the order of the components in the packed formats software drawing uses */
++static void
++describeComponents(IOSurfacePlaneRecord *plane, uint32_t format)
++{
++	enum { A = 1, R, G, B };
++	static const uint8_t bgra[4] = { B, G, R, A }, argb[4] = { A, R, G, B }, rgba[4] = { R, G, B, A };
++	const uint8_t *names;
++	const bool half = format == 'RGhA';
++
++	switch (format) {
++	case 'BGRA': names = bgra; break;
++	case 'ARGB': case 32: names = argb; break;
++	case 'RGBA': case 'RGhA': names = rgba; break;
++	default: return;
++	}
++	plane->components = 4;
++	for (int i = 0; i < 4; i++) {
++		plane->componentDepth[i] = half ? 16 : 8;
++		plane->componentOffset[i] = (uint8_t)(i * plane->componentDepth[i]);
++		plane->componentName[i] = names[i];
++		plane->componentType[i] = half ? 3 : 1;
++		plane->componentRange[i] = 1;
++	}
++}
++
++static IOBufferMemoryDescriptor *
++allocate(vm_size_t size)
++{
++	return IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	           kIODirectionInOut | kIOMemoryPageable | kIOMemoryKernelUserShared, size, PAGE_SIZE);
++}
++
++IOSurface *
++IOSurface::create(OSDictionary *d, task_t task)
++{
++	IOSurface *s = OSTypeAlloc(IOSurface);
++	if (s == NULL) {
++		return NULL;
++	}
++	if (!s->init()) {
++		s->release();
++		return NULL;
++	}
++
++	IOSurfaceRecord *r = &s->record;
++	bzero(r, sizeof(*r));
++	const uint32_t w = number(d, "IOSurfaceWidth", 0), h = number(d, "IOSurfaceHeight", 0);
++	const uint32_t format = number(d, "IOSurfacePixelFormat", 0);
++	const uint32_t offset = number(d, "IOSurfaceOffset", 0);
++	const uint32_t bpe = number(d, "IOSurfaceBytesPerElement",
++	    format == 'BGRA' || format == 'ARGB' || format == 32 ? 4 : format == 'RGhA' ? 8 : 1);
++	const uint32_t ew = max(number(d, "IOSurfaceElementWidth", 1), 1u);
++	const uint32_t eh = max(number(d, "IOSurfaceElementHeight", 1), 1u);
++	const uint64_t row = (((uint64_t)w + ew - 1) / ew * bpe + 63) & ~63ULL;
++	const uint32_t bytesPerRow = number(d, "IOSurfaceBytesPerRow", (uint32_t)min(row, (uint64_t)UINT32_MAX));
++	uint64_t need = (uint64_t)bytesPerRow * (((uint64_t)h + eh - 1) / eh) + offset, end = 0;
++	uint64_t size = number64(d, "IOSurfaceAllocSize");
++
++	r->width = w;
++	r->height = h;
++	r->bytesPerRow = bytesPerRow;
++	r->offset = offset;
++	r->pixelFormat = format;
++	r->bytesPerElement = (uint16_t)bpe;
++	r->elementWidth = (uint8_t)ew;
++	r->elementHeight = (uint8_t)eh;
++	r->cacheMode = number(d, "IOSurfaceCacheMode", 0);
++	r->subsampling = (uint8_t)number(d, "IOSurfaceSubsampling", 0);
++	r->protection = number64(d, "IOSurfaceProtectionOptions");
++	r->noUseCount = d->getObject("IOSurfaceProhibitUseCount") == kOSBooleanTrue;
++
++	OSArray *planes = OSDynamicCast(OSArray, d->getObject("IOSurfacePlaneInfo"));
++	for (uint32_t i = 0; planes != NULL && i < planes->getCount() && i < kPlanesMax; i++) {
++		OSDictionary *q = OSDynamicCast(OSDictionary, planes->getObject(i));
++		IOSurfacePlaneRecord *p = &r->plane[i];
++		if (q == NULL) {
++			break;
++		}
++		r->planes = i + 1;
++		p->width = number(q, "IOSurfacePlaneWidth", w);
++		p->height = number(q, "IOSurfacePlaneHeight", h);
++		p->bytesPerElement = (uint16_t)number(q, "IOSurfacePlaneBytesPerElement", bpe);
++		p->elementWidth = (uint8_t)number(q, "IOSurfacePlaneElementWidth", 1);
++		p->elementHeight = (uint8_t)number(q, "IOSurfacePlaneElementHeight", 1);
++		p->bytesPerRow = number(q, "IOSurfacePlaneBytesPerRow", (p->width * p->bytesPerElement + 63) & ~63u);
++		p->offset = number(q, "IOSurfacePlaneOffset", (uint32_t)((end + 63) & ~63ULL));
++		p->size = number(q, "IOSurfacePlaneSize", p->bytesPerRow * p->height);
++		end = max(end, (uint64_t)p->offset + p->size);
++	}
++	if (r->planes != 0) {
++		need = end;
++	} else {
++		r->plane[0].width = w;
++		r->plane[0].height = h;
++		r->plane[0].bytesPerRow = bytesPerRow;
++		r->plane[0].offset = offset;
++		describeComponents(&r->plane[0], format);
++	}
++
++	size = max(size, need);
++	if (size == 0 || size > kMaxSurfaceSize) {
++		IOLog("BCM2711 IOSurface: no surface of %llu bytes (%ux%u)\n", size, w, h);
++		s->release();
++		return NULL;
++	}
++	s->clientAddress = number64(d, "IOSurfaceAddress");
++	if (s->clientAddress != 0) {
++		s->memory = IOMemoryDescriptor::withAddressRange(s->clientAddress, size, kIODirectionInOut, task);
++		if (s->memory != NULL && s->memory->prepare() != kIOReturnSuccess) {
++			OSSafeReleaseNULL(s->memory);
++		}
++		s->clientTask = task;
++	} else {
++		size = round_page(size);
++		s->memory = allocate(size);
++	}
++	s->sharedMemory = allocate(PAGE_SIZE);
++	s->values = OSDictionary::withCapacity(4);
++	if (s->memory == NULL || s->sharedMemory == NULL || s->values == NULL) {
++		IOLog("BCM2711 IOSurface: no memory for %llu bytes\n", size);
++		s->release();
++		return NULL;
++	}
++	r->size = (uint32_t)size;
++	s->shared = (IOSurfaceSharedPage *)s->sharedMemory->getBytesNoCopy();
++	bzero(s->shared, PAGE_SIZE);
++	s->values->setCapacityIncrement(8);
++	s->values->setObject("CreationProperties", d);
++	s->shared->valuesGeneration = 1;
++	s->shared->valuesSize = 4096;
++
++	IOLockLock(gIOSurfaceLock);
++	r->id = gNextSurfaceID++;
++	r->traceID = r->id;
++	s->shared->id = r->id;
++	s->users = 1;
++	s->retain(); /* for the list; the reference from OSTypeAlloc is the caller's */
++	s->next = gSurfaces;
++	gSurfaces = s;
++	IOLockUnlock(gIOSurfaceLock);
++	return s;
++}
++
++/* each user holds one reference; the list has its own while there are users */
++IOSurface *
++IOSurface::find(uint32_t surfaceID)
++{
++	IOSurface *s;
++
++	IOLockLock(gIOSurfaceLock);
++	for (s = gSurfaces; s != NULL && s->record.id != surfaceID; s = s->next) {
++	}
++	if (s != NULL) {
++		s->users++;
++		s->retain();
++	}
++	IOLockUnlock(gIOSurfaceLock);
++	return s;
++}
++
++/* the caller has a reference of some kind already */
++void
++IOSurface::use(void)
++{
++	IOLockLock(gIOSurfaceLock);
++	retain();
++	if (users++ == 0) {
++		retain();
++		next = gSurfaces;
++		gSurfaces = this;
++	}
++	IOLockUnlock(gIOSurfaceLock);
++}
++
++void
++IOSurface::unuse(void)
++{
++	bool last;
++
++	IOLockLock(gIOSurfaceLock);
++	last = --users == 0;
++	if (last) {
++		for (IOSurface **p = &gSurfaces; *p != NULL; p = &(*p)->next) {
++			if (*p == this) {
++				*p = next;
++				break;
++			}
++		}
++	}
++	IOLockUnlock(gIOSurfaceLock);
++	if (last) {
++		release();
++	}
++	release();
++}
++
++/* IOSurface.framework caches values until this odd number changes; call with gIOSurfaceLock held */
++uint32_t
++IOSurface::valuesChanged(void)
++{
++	shared->valuesGeneration = (shared->valuesGeneration + 2) | 1;
++	return shared->valuesGeneration;
++}
++
++uint8_t *
++IOSurface::pixels(uint64_t bytes)
++{
++	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++
++	if (buffer == NULL || record.offset + bytes > buffer->getLength()) {
++		return NULL;
++	}
++	return (uint8_t *)buffer->getBytesNoCopy() + record.offset;
++}
++
++void
++IOSurface::free(void)
++{
++	if (memory != NULL && clientAddress != 0) {
++		memory->complete();
++	}
++	OSSafeReleaseNULL(memory);
++	OSSafeReleaseNULL(sharedMemory);
++	OSSafeReleaseNULL(values);
++	OSObject::free();
++}
++
++class IOSurfaceRoot : public IOService {
++	OSDeclareDefaultStructors(IOSurfaceRoot);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++/* a surface one client has open */
++struct SurfaceHold {
++	SurfaceHold *next;
++	IOSurface   *surface;
++	IOMemoryMap *map, *sharedMap;
++	uint32_t     count;             /* times it was handed out */
++	uint32_t     useCount[2];
++};
++
++class IOSurfaceRootUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
++
++	IOService     *root = NULL;
++	task_t         task = NULL;
++	IOLock        *clientLock = NULL;
++	SurfaceHold   *holds = NULL;    /* under lock */
++	IOExternalTrap traps[6];
++
++	SurfaceHold *held(uint32_t surfaceID);
++	void drop(SurfaceHold *hold);
++	IOSurface *mine(uint32_t surfaceID);
++	IOReturn give(IOSurface *surface, IOExternalMethodArguments *a, bool byPort);
++	IOReturn copyValues(IOSurface *surface, IOExternalMethodArguments *a);
++	IOReturn call(uint32_t selector, IOExternalMethodArguments *a, const uint8_t *in, uint32_t length);
++
++	IOReturn trapUse(void *surfaceID, void *category, void *, void *, void *, void *);
++	IOReturn trapUnuse(void *surfaceID, void *category, void *, void *, void *, void *);
++	IOReturn trapLock(void *surfaceID, void *options, void *seed, void *, void *, void *);
++	IOReturn trapUnlock(void *surfaceID, void *options, void *seed, void *, void *, void *);
++	IOReturn trapFlush(void *surfaceID, void *, void *, void *, void *, void *);
++	IOReturn trapRelease(void *surfaceID, void *, void *, void *, void *, void *);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOService *getService(void) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **target, UInt32 index) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceRoot, IOService);
++OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
++
++bool
++IOSurfaceRoot::start(IOService *provider)
++{
++	if (!a72_arm64e_enabled || !IOService::start(provider)) {
++		return false;
++	}
++	gIOSurfaceLock = IOLockAlloc();
++	if (gIOSurfaceLock == NULL) {
++		return false;
++	}
++	setName("IOSurfaceRoot");
++	registerService();
++	return true;
++}
++
++IOReturn
++IOSurfaceRoot::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	IOSurfaceRootUserClient *client = OSTypeAlloc(IOSurfaceRootUserClient);
++
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnBadArgument;
++	}
++	if (!client->attach(this) || !client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++bool
++IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	task = owningTask;
++	clientLock = IOLockAlloc();
++	return clientLock != NULL && IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++bool
++IOSurfaceRootUserClient::start(IOService *provider)
++{
++	const IOTrap functions[6] = {
++		(IOTrap) & IOSurfaceRootUserClient::trapUse, (IOTrap) & IOSurfaceRootUserClient::trapUnuse,
++		(IOTrap) & IOSurfaceRootUserClient::trapLock, (IOTrap) & IOSurfaceRootUserClient::trapUnlock,
++		(IOTrap) & IOSurfaceRootUserClient::trapFlush, (IOTrap) & IOSurfaceRootUserClient::trapRelease,
++	};
++
++	root = provider;
++	for (int i = 0; i < 6; i++) {
++		traps[i].object = this;
++		traps[i].func = functions[i];
++	}
++	return IOUserClient::start(provider);
++}
++
++void
++IOSurfaceRootUserClient::free(void)
++{
++	while (holds != NULL) {
++		drop(holds);
++	}
++	if (clientLock != NULL) {
++		IOLockFree(clientLock);
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOSurfaceRootUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOService *
++IOSurfaceRootUserClient::getService(void)
++{
++	return root;
++}
++
++IOExternalTrap *
++IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **target, UInt32 index)
++{
++	if (index >= 6) {
++		return NULL;
++	}
++	*target = this;
++	return &traps[index];
++}
++
++SurfaceHold *
++IOSurfaceRootUserClient::held(uint32_t surfaceID)
++{
++	SurfaceHold *h;
++
++	for (h = holds; h != NULL && h->surface->record.id != surfaceID; h = h->next) {
++	}
++	return h;
++}
++
++void
++IOSurfaceRootUserClient::drop(SurfaceHold *hold)
++{
++	for (SurfaceHold **p = &holds; *p != NULL; p = &(*p)->next) {
++		if (*p == hold) {
++			*p = hold->next;
++			break;
++		}
++	}
++	for (int c = 0; c < 2; c++) {
++		OSAddAtomic(-(SInt32)hold->useCount[c], &hold->surface->shared->useCount[c]);
++	}
++	OSSafeReleaseNULL(hold->map);
++	OSSafeReleaseNULL(hold->sharedMap);
++	hold->surface->unuse();
++	IOFreeType(hold, SurfaceHold);
++}
++
++/* a surface this client has open, retained for the caller */
++IOSurface *
++IOSurfaceRootUserClient::mine(uint32_t surfaceID)
++{
++	IOSurface *s = NULL;
++
++	IOLockLock(clientLock);
++	SurfaceHold *h = held(surfaceID);
++	if (h != NULL) {
++		s = h->surface;
++		s->retain();
++	}
++	IOLockUnlock(clientLock);
++	return s;
++}
++
++/* map a surface into the client and fill in its record; base ~0 says "you have it already" for a lookup by port */
++IOReturn
++IOSurfaceRootUserClient::give(IOSurface *s, IOExternalMethodArguments *a, bool byPort)
++{
++	IOSurfaceRecord *out = (IOSurfaceRecord *)a->structureOutput;
++	const bool own = s->clientAddress != 0 && s->clientTask == task;
++
++	if (out == NULL || a->structureOutputSize < sizeof(*out)) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(clientLock);
++	SurfaceHold *h = held(s->record.id);
++	const bool again = h != NULL && byPort;
++	if (h == NULL) {
++		h = IOMallocType(SurfaceHold);
++		s->use();
++		h->surface = s;
++		if (!own) {
++			h->map = s->memory->createMappingInTask(task, 0, kIOMapAnywhere);
++		}
++		h->sharedMap = s->sharedMemory->createMappingInTask(task, 0, kIOMapAnywhere | kIOMapReadOnly);
++		h->next = holds;
++		holds = h;
++		if (h->sharedMap == NULL || (h->map == NULL && !own)) {
++			drop(h);
++			IOLockUnlock(clientLock);
++			return kIOReturnNoMemory;
++		}
++	}
++	if (!again) {
++		h->count++;
++	}
++	*out = s->record;
++	out->base = again ? ~0ULL : h->map ? h->map->getVirtualAddress() : s->clientAddress;
++	out->shared = h->sharedMap->getVirtualAddress();
++	out->stamps = out->shared + kIOSurfaceStampsOffset;
++	out->seed = s->shared->seed;
++	IOLockUnlock(clientLock);
++	a->structureOutputSize = sizeof(*out);
++	return kIOReturnSuccess;
++}
++
++#define SURFACE_ID(p) ((uint32_t)(uintptr_t)(p))
++
++IOReturn
++IOSurfaceRootUserClient::trapUse(void *surfaceID, void *category, void *, void *, void *, void *)
++{
++	const int c = SURFACE_ID(category) & 1;
++
++	IOLockLock(clientLock);
++	SurfaceHold *h = held(SURFACE_ID(surfaceID));
++	if (h != NULL) {
++		h->useCount[c]++;
++		OSIncrementAtomic(&h->surface->shared->useCount[c]);
++	}
++	IOLockUnlock(clientLock);
++	return h ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUnuse(void *surfaceID, void *category, void *, void *, void *, void *)
++{
++	const int c = SURFACE_ID(category) & 1;
++	IOReturn result = kIOReturnBadArgument;
++
++	IOLockLock(clientLock);
++	SurfaceHold *h = held(SURFACE_ID(surfaceID));
++	if (h != NULL && h->useCount[c] != 0) {
++		h->useCount[c]--;
++		OSDecrementAtomic(&h->surface->shared->useCount[c]);
++		result = kIOReturnSuccess;
++	}
++	IOLockUnlock(clientLock);
++	return result;
++}
++
++/* memory is coherent and never moves, so locking only reports the seed: a number that changes with the contents */
++IOReturn
++IOSurfaceRootUserClient::trapLock(void *surfaceID, void *, void *seed, void *, void *, void *)
++{
++	IOSurface *s = mine(SURFACE_ID(surfaceID));
++
++	if (s == NULL) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t value = s->shared->seed;
++	s->release();
++	return copyout(&value, (user_addr_t)seed, sizeof(value)) ? kIOReturnBadArgument : kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUnlock(void *surfaceID, void *options, void *seed, void *, void *, void *)
++{
++	enum { kLockReadOnly = 1 };
++	IOSurface *s = mine(SURFACE_ID(surfaceID));
++
++	if (s == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (!(SURFACE_ID(options) & kLockReadOnly)) {
++		OSIncrementAtomic((volatile SInt32 *)&s->shared->seed);
++	}
++	uint32_t value = s->shared->seed;
++	s->release();
++	return copyout(&value, (user_addr_t)seed, sizeof(value)) ? kIOReturnBadArgument : kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapFlush(void *, void *, void *, void *, void *, void *)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapRelease(void *surfaceID, void *, void *, void *, void *, void *)
++{
++	IOLockLock(clientLock);
++	SurfaceHold *h = held(SURFACE_ID(surfaceID));
++	if (h != NULL && --h->count == 0) {
++		drop(h);
++	}
++	IOLockUnlock(clientLock);
++	return h ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++/* {0, generation, serialized values}, in the arguments or in the client's memory */
++IOReturn
++IOSurfaceRootUserClient::copyValues(IOSurface *s, IOExternalMethodArguments *a)
++{
++	OSSerialize *text = OSSerialize::binaryWithCapacity(4096);
++	uint32_t header[2] = { 0, 0 };
++	IOReturn result = kIOReturnNoMemory;
++
++	if (text == NULL) {
++		return result;
++	}
++	IOLockLock(gIOSurfaceLock);
++	const bool ok = s->values->serialize(text);
++	header[1] = s->shared->valuesGeneration;
++	IOLockUnlock(gIOSurfaceLock);
++
++	const uint32_t length = text->getLength(), total = length + sizeof(header);
++	IOMemoryDescriptor *m = a->structureOutputDescriptor;
++	if (!ok) {
++		result = kIOReturnNoMemory;
++	} else if (m != NULL) {
++		result = m->getLength() < total ? kIOReturnNoSpace : m->prepare();
++		if (result == kIOReturnSuccess) {
++			m->writeBytes(0, header, sizeof(header));
++			m->writeBytes(sizeof(header), text->text(), length);
++			m->complete();
++			a->structureOutputDescriptorSize = total;
++		}
++	} else if (a->structureOutput == NULL || a->structureOutputSize < total) {
++		result = kIOReturnNoSpace;
++	} else {
++		memcpy(a->structureOutput, header, sizeof(header));
++		memcpy((uint8_t *)a->structureOutput + sizeof(header), text->text(), length);
++		a->structureOutputSize = total;
++		result = kIOReturnSuccess;
++	}
++	text->release();
++	return result;
++}
++
++static void
++returnGeneration(IOExternalMethodArguments *a, uint32_t generation)
++{
++	if (a->structureOutput != NULL && a->structureOutputSize >= sizeof(generation)) {
++		memcpy(a->structureOutput, &generation, sizeof(generation));
++		a->structureOutputSize = sizeof(generation);
++	}
++}
++
++IOReturn
++IOSurfaceRootUserClient::call(uint32_t selector, IOExternalMethodArguments *a, const uint8_t *in, uint32_t length)
++{
++	const uint64_t scalar0 = a->scalarInputCount > 0 ? a->scalarInput[0] : 0;
++	const uint64_t scalar1 = a->scalarInputCount > 1 ? a->scalarInput[1] : 0;
++	IOReturn result = kIOReturnBadArgument;
++	uint32_t inID = 0, generation;
++	OSObject *object = NULL;
++	IOSurface *s;
++
++	if (in != NULL && length >= sizeof(inID)) {
++		memcpy(&inID, in, sizeof(inID));
++	}
++	switch (selector) {
++	case 0x00: {    /* create: properties -> record */
++		object = in ? OSUnserializeXML((const char *)in, length) : NULL;
++		OSDictionary *properties = OSDynamicCast(OSDictionary, object);
++		if (properties != NULL) {
++			s = IOSurface::create(properties, task);
++			result = kIOReturnNoMemory;
++			if (s != NULL) {
++				s->record.parent = (uint32_t)scalar0;
++				result = give(s, a, false);
++				s->unuse();
++			}
++		}
++		OSSafeReleaseNULL(object);
++		return result;
++	}
++	case 0x04:      /* look up by number */
++		s = IOSurface::find((uint32_t)scalar0);
++		if (s == NULL) {
++			return kIOReturnNotFound;
++		}
++		result = give(s, a, false);
++		s->unuse();
++		return result;
++	case 0x22:      /* look up by Mach port */
++		result = copyObjectForPortNameInTask(task, (mach_port_name_t)scalar0, &object);
++		if (result == kIOReturnSuccess) {
++			s = OSDynamicCast(IOSurface, object);
++			result = s ? give(s, a, true) : kIOReturnBadArgument;
++		}
++		OSSafeReleaseNULL(object);
++		return result;
++	case 0x23:      /* make a Mach port */
++		s = a->scalarOutputCount > 0 ? mine((uint32_t)scalar0) : NULL;
++		if (s != NULL) {
++			mach_port_name_t port = 0;
++			result = copyPortNameForObjectInTask(task, s, &port);
++			a->scalarOutput[0] = port;
++			s->release();
++		}
++		return result;
++	case 0x05:      /* set the YCbCr matrix */
++		s = mine((uint32_t)scalar0);
++		if (s != NULL) {
++			s->shared->ycbcrMatrix = (uint32_t)scalar1;
++			s->release();
++			result = kIOReturnSuccess;
++		}
++		return result;
++	case 0x09: {    /* set values: {id, 0, serialized [value, key] or [dictionary]} -> generation */
++		s = length > 8 ? mine(inID) : NULL;
++		if (s == NULL) {
++			return result;
++		}
++		object = OSUnserializeXML((const char *)in + 8, length - 8);
++		OSArray *array = OSDynamicCast(OSArray, object);
++		OSObject *value = array ? array->getObject(0) : NULL;
++		if (value != NULL) {
++			OSString *key = OSDynamicCast(OSString, array->getObject(1));
++			OSDictionary *many = OSDynamicCast(OSDictionary, value);
++			IOLockLock(gIOSurfaceLock);
++			if (key != NULL ? s->values->setObject(key, value) : many != NULL && s->values->merge(many)) {
++				result = kIOReturnSuccess;
++			}
++			generation = s->valuesChanged();
++			IOLockUnlock(gIOSurfaceLock);
++			returnGeneration(a, generation);
++		}
++		OSSafeReleaseNULL(object);
++		s->release();
++		return result;
++	}
++	case 0x0a:      /* copy the values: {id, 0, key}; the framework picks the key itself */
++		s = length >= 8 ? mine(inID) : NULL;
++		if (s != NULL) {
++			result = copyValues(s, a);
++			s->release();
++		}
++		return result;
++	case 0x0b: {    /* remove a value, or all: {id, 0, key} -> generation */
++		char key[128];
++		s = length >= 8 ? mine(inID) : NULL;
++		if (s == NULL) {
++			return result;
++		}
++		const uint32_t n = min(length - 8, (uint32_t)sizeof(key) - 1);
++		memcpy(key, in + 8, n);
++		key[n] = 0;
++		IOLockLock(gIOSurfaceLock);
++		if (key[0] != 0) {
++			s->values->removeObject(key);
++		} else {
++			s->values->flushCollection();
++		}
++		generation = s->valuesChanged();
++		IOLockUnlock(gIOSurfaceLock);
++		returnGeneration(a, generation);
++		s->release();
++		return kIOReturnSuccess;
++	}
++	case 0x0d: {    /* limits: alignment masks and maximum sizes */
++		static const uint32_t limits[6] = { 63, 63, 65536 * 4, 16384, 16384, 1u << 16 };
++		if (a->structureOutput != NULL && a->structureOutputSize >= sizeof(limits)) {
++			memcpy(a->structureOutput, limits, sizeof(limits));
++			a->structureOutputSize = sizeof(limits);
++			result = kIOReturnSuccess;
++		}
++		return result;
++	}
++	case 0x1b: {    /* fixed attachments (colour information): {bytes[0x70], size, 0, mask, 0, id} */
++		struct {
++			uint8_t bytes[0x70];
++			uint32_t size, x74, mask, x7c, id, x84;
++		} set;
++		static_assert(sizeof(set) == 0x88, "IOSurface attachment layout");
++		if (in == NULL || length != sizeof(set)) {
++			return result;
++		}
++		memcpy(&set, in, sizeof(set));
++		s = mine(set.id);
++		if (s != NULL) {
++			memcpy(s->shared->attachments, set.bytes, min(set.size, (uint32_t)sizeof(set.bytes)));
++			OSBitOrAtomic(set.mask, &s->shared->attachmentMask);
++			s->release();
++			result = kIOReturnSuccess;
++		}
++		return result;
++	}
++	case 0x2d:      /* set a time stamp */
++		s = mine((uint32_t)scalar0);
++		if (s != NULL) {
++			memcpy((uint8_t *)s->shared + kIOSurfaceStampsOffset + 4 * sizeof(scalar1), &scalar1, sizeof(scalar1));
++			s->release();
++			result = kIOReturnSuccess;
++		}
++		return result;
++	case 0x14:      /* purgeable state: never purged */
++	case 0x19:
++		if (a->scalarOutputCount > 0) {
++			a->scalarOutput[0] = 0;
++		}
++		return kIOReturnSuccess;
++	case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x18: case 0x21: case 0x2b: case 0x2e: case 0x2f:
++		return kIOReturnSuccess; /* bookkeeping without an effect here */
++	case 0x2c:
++		return kIOReturnUnsupported;
++	default: {
++		static uint64_t logged;
++		if (selector < 64 && !(logged >> selector & 1)) {
++			logged |= 1ULL << selector;
++			IOLog("BCM2711 IOSurface: selector 0x%x not supported\n", selector);
++		}
++		return kIOReturnUnsupported;
++	}
++	}
++}
++
++IOReturn
++IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	IOMemoryDescriptor *m = a->structureInputDescriptor;
++	IOReturn result;
++
++	if (m == NULL) {
++		return call(selector, a, (const uint8_t *)a->structureInput, a->structureInputSize);
++	}
++	/* large input: work on a copy, the client can change the original meanwhile */
++	const uint64_t length = m->getLength();
++	if (length == 0 || length > kMaxProperties) {
++		return kIOReturnBadArgument;
++	}
++	uint8_t *copy = (uint8_t *)IOMallocData(length);
++	if (copy == NULL) {
++		return kIOReturnNoMemory;
++	}
++	result = m->prepare();
++	if (result == kIOReturnSuccess) {
++		const IOByteCount got = m->readBytes(0, copy, length);
++		m->complete();
++		result = got == length ? call(selector, a, copy, (uint32_t)length) : kIOReturnVMError;
++	}
++	IOFreeData(copy, length);
++	return result;
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/Kernel/arm/BCM2711IOSurface.h b/iokit/Kernel/arm/BCM2711IOSurface.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711IOSurface.h
+@@ -0,0 +1,81 @@
++/*
++ * IOSurface objects as the kernel side of macOS 13.5's IOSurface.framework needs them. The record and shared-page
++ * layouts were found by looking at how IOSurface.framework (22G74) reads them; unknown fields are named x<offset>.
++ */
++#pragma once
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/c++/OSDictionary.h>
++
++extern "C" bool a72_arm64e_enabled; /* sleh.c */
++
++struct IOSurfacePlaneRecord {
++	uint32_t width, height, x08, offset, bytesPerRow, size;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight, components, addressFormat, x1e[2];
++	uint8_t  componentDepth[4], componentOffset[4], componentName[4], componentType[4], componentRange[4];
++	uint8_t  x34[76];
++};
++static_assert(sizeof(IOSurfacePlaneRecord) == 128 && __offsetof(IOSurfacePlaneRecord, componentDepth) == 32,
++    "IOSurface plane layout");
++
++struct IOSurfaceRecord {
++	uint64_t base, shared, stamps;  /* addresses in the client's task */
++	uint32_t id, size, width, height, bytesPerRow, offset, pixelFormat, x34, planes, x3c;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++	uint32_t cacheMode, seed;
++	uint8_t  subsampling, noUseCount, x4e[2];
++	uint32_t parent, slices;
++	uint64_t traceID, protection;
++	IOSurfacePlaneRecord plane[20];
++};
++static_assert(sizeof(IOSurfaceRecord) == 0xa68 && __offsetof(IOSurfaceRecord, bytesPerElement) == 64 &&
++    __offsetof(IOSurfaceRecord, parent) == 80 && __offsetof(IOSurfaceRecord, protection) == 96,
++    "IOSurface record layout");
++
++/* one page per surface that clients map read-only */
++struct IOSurfaceSharedPage {
++	uint64_t id;
++	uint32_t x08, seed;
++	uint64_t x10;
++	volatile SInt32 useCount[2];
++	uint32_t valuesGeneration, ycbcrMatrix, valuesSize, x2c;
++	uint8_t  attachments[0x70];
++	uint32_t xa0[4], attachmentMask;
++};
++static_assert(__offsetof(IOSurfaceSharedPage, useCount) == 24 &&
++    __offsetof(IOSurfaceSharedPage, attachments) == 48 && __offsetof(IOSurfaceSharedPage, xa0) == 160,
++    "IOSurface shared page layout");
++enum { kIOSurfaceStampsOffset = 0x800 }; /* in the shared page */
++
++/*
++ * A surface can be found by its number while somebody uses it: each use() is one user, unuse() ends it. Mach ports
++ * keep the object itself alive (by retaining it), and make it findable again when it is looked up through one.
++ */
++class IOSurface : public OSObject {
++	OSDeclareDefaultStructors(IOSurface);
++
++	IOSurface *next = NULL;
++	uint32_t   users = 0;           /* under gIOSurfaceLock, like next */
++
++public:
++	IOSurfaceRecord           record;
++	IOMemoryDescriptor       *memory = NULL;
++	IOBufferMemoryDescriptor *sharedMemory = NULL;
++	IOSurfaceSharedPage      *shared = NULL;
++	OSDictionary             *values = NULL;        /* under gIOSurfaceLock */
++	mach_vm_address_t         clientAddress = 0;    /* memory the creator brought along */
++	task_t                    clientTask = NULL;    /* only compared, never used */
++
++	static IOSurface *create(OSDictionary *properties, task_t task); /* one user, the caller */
++	static IOSurface *find(uint32_t surfaceID);                      /* one more user, the caller */
++	void use(void);
++	void unuse(void);
++	uint32_t valuesChanged(void);
++	/* the pixels in kernel memory if the surface has `bytes` from its offset on, else NULL */
++	uint8_t *pixels(uint64_t bytes);
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++extern IOLock *gIOSurfaceLock;
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -71,6 +71,24 @@ const char * gIOKernelConfigTables =
+     "     'IOResourceMatch' = IOKit;"
+     "     'IOMatchCategory' = BCM2837Pointer;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IOSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOKit;"
++    "     'IOMatchCategory' = IOSurfaceRoot;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOMobileFramebuffer;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOKit;"
++    "     'IOMatchCategory' = IOMobileFramebuffer;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOHIDSystem;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOKit;"
++    "     'IOMatchCategory' = IOHIDSystem;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,3 +16,6 @@ iokit/Kernel/arm/BCM2711SysTimer.cpp                              optional iokit
+ iokit/Kernel/arm/BCM2837Framebuffer.cpp                           optional iokitcpp
+ iokit/Kernel/arm/BCM2837Pointer.cpp                               optional iokitcpp
+ iokit/Kernel/arm/BCM2711Entitlements.cpp                          optional iokitcpp
++iokit/Kernel/arm/BCM2711IOSurface.cpp                             optional iokitcpp
++iokit/Kernel/arm/BCM2711Display.cpp                               optional iokitcpp
++iokit/Kernel/arm/BCM2711HIDSystem.cpp                             optional iokitcpp

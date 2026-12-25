@@ -1,0 +1,379 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -14,6 +14,12 @@
+  *
+  * Interfaces no kernel path uses on BCM2837 (they serve other Apple kexts)
+  * panic with a clear message instead of being NULL.
++ *
++ * a72_arm64e=1 changes this, because Apple's daemons do not work without entitlements: the "A72 code signing"
++ * policy at the end of this file then accepts every well-formed signature, reports it as signed (CS_SIGNED), takes
++ * the signature's word for being part of the operating system (CS_PLATFORM_BINARY), and the queries answer from the
++ * XML entitlements in it. NOTHING CHECKS WHO MADE THE SIGNATURE (no trust cache, no certificates), so any program
++ * can claim to be Apple's and give itself any entitlement. Do not use it where that matters.
+  */
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <kern/debug.h>
+@@ -22,17 +28,43 @@
+ #include <mach/kern_return.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
++#include <sys/codesign.h>
++#include <sys/priv.h>
++#include <sys/ubc_internal.h>
++#include <security/mac_policy.h>
++
++extern bool a72_arm64e_enabled; /* sleh.c */
++
++/* iokit/Kernel/arm/BCM2711Entitlements.cpp */
++extern void *a72_entitlements_create(const char *xml, size_t length);
++extern bool a72_entitlements_is_true(const void *object, const char *name);
++extern bool a72_entitlements_has_string(const void *object, const char *name, const char *value);
++extern void *a72_entitlements_copy_value(const void *object, const char *name);
++extern void *a72_entitlements_serialize(const void *object);
++extern const char *a72_entitlements_text(void *serialized, size_t *length);
++
++/* the entitlements of a running program; NULL without a72_arm64e=1, since nothing is CS_SIGNED then */
++static void *
++proc_entitlements(const proc_t proc)
++{
++	struct cs_blob *blob = proc ? csproc_get_blob(proc) : NULL;
++
++	return blob ? csblob_os_entitlements_get(blob) : NULL;
++}
+ 
+ static void
+ sweet_amfi_entitlements_invalidate(__unused void *os_entitlements)
+ {
+-	/* No OSEntitlements objects are ever created. */
++	/* Nothing cached outside the object, which its owner releases. */
+ }
+ 
+ static void *
+-sweet_amfi_entitlements_as_dict(__unused void *os_entitlements)
++sweet_amfi_entitlements_as_dict(void *os_entitlements)
+ {
+-	return NULL;
++	if (os_entitlements) {
++		osobject_retain(os_entitlements);
++	}
++	return os_entitlements;
+ }
+ 
+ static CEError_t
+@@ -51,10 +83,29 @@ sweet_amfi_entitlements_get_transmuted(__unused void *os_entitlements,
+ }
+ 
+ static bool
+-sweet_amfi_entitlements_get_xml(__unused void *os_entitlements,
+-    __unused CS_GenericBlob **blob)
++sweet_amfi_entitlements_get_xml(void *os_entitlements, CS_GenericBlob **blob)
+ {
+-	return false;
++	/* the caller frees the blob with kfree_data() and its length field */
++	void *serialized = a72_entitlements_serialize(os_entitlements);
++	CS_GenericBlob *out = NULL;
++	size_t length;
++	const char *text;
++
++	if (serialized == NULL) {
++		return false;
++	}
++	text = a72_entitlements_text(serialized, &length);
++	if (text != NULL && length < UINT32_MAX - sizeof(*out)) {
++		out = kalloc_data(sizeof(*out) + length, Z_WAITOK);
++	}
++	if (out != NULL) {
++		out->magic = htonl(CSMAGIC_EMBEDDED_ENTITLEMENTS);
++		out->length = htonl((uint32_t)(sizeof(*out) + length));
++		memcpy(out->data, text, length);
++		*blob = out;
++	}
++	osobject_release(serialized);
++	return out != NULL;
+ }
+ 
+ static bool
+@@ -94,51 +145,51 @@ sweet_amfi_adjust_without_monitor(__unused void *os_entitlements,
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_boolean(__unused const void *os_entitlements,
+-    __unused const char *entitlement_name)
++sweet_amfi_query_boolean(const void *os_entitlements, const char *entitlement_name)
+ {
+-	return KERN_DENIED;
++	return a72_entitlements_is_true(os_entitlements, entitlement_name) ? KERN_SUCCESS : KERN_DENIED;
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_boolean_with_proc(__unused const proc_t proc,
+-    __unused const char *entitlement_name)
++sweet_amfi_query_boolean_with_proc(const proc_t proc, const char *entitlement_name)
+ {
+-	return KERN_DENIED;
++	return sweet_amfi_query_boolean(proc_entitlements(proc), entitlement_name);
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_string(__unused const void *os_entitlements,
+-    __unused const char *entitlement_name, __unused const char *entitlement_value)
++sweet_amfi_query_string(const void *os_entitlements, const char *entitlement_name,
++    const char *entitlement_value)
+ {
+-	return KERN_DENIED;
++	return a72_entitlements_has_string(os_entitlements, entitlement_name, entitlement_value) ?
++	       KERN_SUCCESS : KERN_DENIED;
+ }
+ 
+ static kern_return_t
+-sweet_amfi_query_string_with_proc(__unused const proc_t proc,
+-    __unused const char *entitlement_name, __unused const char *entitlement_value)
++sweet_amfi_query_string_with_proc(const proc_t proc, const char *entitlement_name,
++    const char *entitlement_value)
+ {
+-	return KERN_DENIED;
++	return sweet_amfi_query_string(proc_entitlements(proc), entitlement_name, entitlement_value);
+ }
+ 
+ static kern_return_t
+-sweet_amfi_copy_object(__unused const void *os_entitlements,
+-    __unused const char *entitlement_name, void **entitlement_object)
++sweet_amfi_copy_object(const void *os_entitlements, const char *entitlement_name,
++    void **entitlement_object)
+ {
++	void *value = a72_entitlements_copy_value(os_entitlements, entitlement_name);
++
+ 	if (entitlement_object) {
+-		*entitlement_object = NULL;
++		*entitlement_object = value;
++	} else if (value) {
++		osobject_release(value);
+ 	}
+-	return KERN_NOT_FOUND;
++	return value ? KERN_SUCCESS : KERN_NOT_FOUND;
+ }
+ 
+ static kern_return_t
+-sweet_amfi_copy_object_with_proc(__unused const proc_t proc,
+-    __unused const char *entitlement_name, void **entitlement_object)
++sweet_amfi_copy_object_with_proc(const proc_t proc, const char *entitlement_name,
++    void **entitlement_object)
+ {
+-	if (entitlement_object) {
+-		*entitlement_object = NULL;
+-	}
+-	return KERN_NOT_FOUND;
++	return sweet_amfi_copy_object(proc_entitlements(proc), entitlement_name, entitlement_object);
+ }
+ 
+ static const amfi_t sweet_amfi = {
+@@ -165,12 +216,71 @@ static const amfi_t sweet_amfi = {
+ 	},
+ };
+ 
++/*
++ * a72_arm64e=1 only: called for each new code signature, and again to revalidate one. The kernel has checked its
++ * structure and verifies the page hashes; see the top of this file for what is NOT checked.
++ */
++static int
++a72_check_signature(__unused struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
++    struct cs_blob *cs_blob, unsigned int *cs_flags, __unused unsigned int *signer_type, __unused int flags,
++    __unused unsigned int platform, __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
++{
++	void *start = NULL;
++	size_t length = 0;
++
++	*cs_flags |= CS_SIGNED;
++	if (cs_blob->csb_cd != NULL && cs_blob->csb_cd->platform != 0) {
++		*cs_flags |= CS_PLATFORM_BINARY;
++	}
++
++	/* a blob that is revalidated is read-only and has its entitlements already */
++	if (cs_blob->csb_ro_addr != cs_blob && cs_blob->csb_entitlements == NULL &&
++	    csblob_get_entitlements(cs_blob, &start, &length) == 0 &&
++	    start != NULL && length > sizeof(CS_GenericBlob)) {
++		void *entitlements = a72_entitlements_create(((const CS_GenericBlob *)start)->data,
++		    length - sizeof(CS_GenericBlob));
++		if (entitlements != NULL) {
++			csblob_os_entitlements_set(cs_blob, entitlements); /* takes its own reference */
++			osobject_release(entitlements);
++		}
++	}
++	return 0;
++}
++
++/* privileges that Apple's policy grants to programs with the matching entitlement, whatever their user */
++static int
++a72_priv_grant(__unused kauth_cred_t cred, int priv)
++{
++	switch (priv) {
++	case PRIV_WORK_INTERVAL:
++		return sweet_amfi_query_boolean_with_proc(current_proc(),
++		           "com.apple.private.kernel.work-interval") == KERN_SUCCESS ? 0 : EPERM;
++	default:
++		return EPERM;
++	}
++}
++
++static const struct mac_policy_ops a72_signing_ops = {
++	.mpo_vnode_check_signature = a72_check_signature,
++	.mpo_priv_grant = a72_priv_grant,
++};
++static struct mac_policy_conf a72_signing_conf = {
++	.mpc_name = "A72CodeSigning",
++	.mpc_fullname = "A72 code signing (signers are not verified)",
++	.mpc_ops = &a72_signing_ops,
++};
++static mac_policy_handle_t a72_signing_handle;
++
+ __startup_func
+ static void
+ sweet_amfi_register(void)
+ {
+ 	amfi_interface_register(&sweet_amfi);
+-	printf("BCM2837 AMFI: built-in interface registered (no entitlements)\n");
++	if (a72_arm64e_enabled) {
++		mac_policy_register(&a72_signing_conf, &a72_signing_handle, NULL);
++	}
++	printf("BCM2837 AMFI: built-in interface registered (%s)\n",
++	    a72_arm64e_enabled ? "entitlements as claimed, signers not verified" : "no entitlements");
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
+ #endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/Kernel/arm/BCM2711Entitlements.cpp b/iokit/Kernel/arm/BCM2711Entitlements.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711Entitlements.cpp
+@@ -0,0 +1,123 @@
++/*
++ * Entitlement dictionaries for the built-in AMFI interface (bsd/kern/sweet_amfi.c).
++ *
++ * Apple keeps entitlements in objects of the closed CoreEntitlements library. Here such an object is simply the
++ * OSDictionary made from the XML entitlements embedded in the code signature. It never changes after creation.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSSerialize.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSUnserialize.h>
++
++extern "C" {
++void *a72_entitlements_create(const char *xml, size_t length);
++bool a72_entitlements_is_true(const void *object, const char *name);
++bool a72_entitlements_has_string(const void *object, const char *name, const char *value);
++void *a72_entitlements_copy_value(const void *object, const char *name);
++void *a72_entitlements_serialize(const void *object);
++const char *a72_entitlements_text(void *serialized, size_t *length);
++}
++
++enum { kMaxLength = 1u << 20 };
++
++static OSDictionary *
++dictionary(const void *object)
++{
++	return OSDynamicCast(OSDictionary, (OSObject *)const_cast<void *>(object));
++}
++
++/* a dictionary the caller must release, or NULL if this is not a property list with a dictionary */
++void *
++a72_entitlements_create(const char *xml, size_t length)
++{
++	/* the parser wants a terminating zero, which the signature does not have */
++	char *text = length < kMaxLength ? (char *)IOMallocData(length + 1) : NULL;
++	if (text == NULL) {
++		return NULL;
++	}
++	memcpy(text, xml, length);
++	text[length] = 0;
++	OSObject *object = OSUnserializeXML(text, length + 1);
++	IOFreeData(text, length + 1);
++	OSDictionary *dict = OSDynamicCast(OSDictionary, object);
++
++	if (dict == NULL) {
++		OSSafeReleaseNULL(object);
++	}
++	return dict;
++}
++
++bool
++a72_entitlements_is_true(const void *object, const char *name)
++{
++	OSDictionary *dict = dictionary(object);
++
++	return dict != NULL && dict->getObject(name) == kOSBooleanTrue;
++}
++
++/* the value is this string, or an array that contains it */
++bool
++a72_entitlements_has_string(const void *object, const char *name, const char *value)
++{
++	OSDictionary *dict = dictionary(object);
++	OSObject *found = dict ? dict->getObject(name) : NULL;
++	OSString *string = OSDynamicCast(OSString, found);
++	OSArray *array = OSDynamicCast(OSArray, found);
++
++	if (string != NULL) {
++		return string->isEqualTo(value);
++	}
++	for (unsigned int i = 0; array != NULL && i < array->getCount(); i++) {
++		string = OSDynamicCast(OSString, array->getObject(i));
++		if (string != NULL && string->isEqualTo(value)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* retained for the caller */
++void *
++a72_entitlements_copy_value(const void *object, const char *name)
++{
++	OSDictionary *dict = dictionary(object);
++	OSObject *found = dict ? dict->getObject(name) : NULL;
++
++	if (found != NULL) {
++		found->retain();
++	}
++	return found;
++}
++
++/* the dictionary as XML: an object for the caller to release, whose text a72_entitlements_text() returns */
++void *
++a72_entitlements_serialize(const void *object)
++{
++	OSDictionary *dict = dictionary(object);
++	OSSerialize *out = dict ? OSSerialize::withCapacity(4096) : NULL;
++
++	if (out != NULL && !dict->serialize(out)) {
++		OSSafeReleaseNULL(out);
++	}
++	return out;
++}
++
++const char *
++a72_entitlements_text(void *serialized, size_t *length)
++{
++	OSSerialize *out = OSDynamicCast(OSSerialize, (OSObject *)serialized);
++
++	if (out == NULL || out->getLength() == 0) {
++		*length = 0;
++		return NULL;
++	}
++	*length = out->getLength() - 1; /* counts the terminating zero */
++	return out->text();
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,3 +15,4 @@ iokit/Kernel/arm/BCM2711GIC.cpp                                   optional iokit
+ iokit/Kernel/arm/BCM2711SysTimer.cpp                              optional iokitcpp
+ iokit/Kernel/arm/BCM2837Framebuffer.cpp                           optional iokitcpp
+ iokit/Kernel/arm/BCM2837Pointer.cpp                               optional iokitcpp
++iokit/Kernel/arm/BCM2711Entitlements.cpp                          optional iokitcpp
