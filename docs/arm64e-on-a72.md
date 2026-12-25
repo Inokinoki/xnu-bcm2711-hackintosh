@@ -190,6 +190,7 @@ All three do nothing without `a72_arm64e=1`.
 | no display found | IOMobileFramebuffer.framework counts `display-subsystem` nodes under `arm-io` | `disp0` in `tools/pi_adt.py` |
 | surfaces in a compressed format | Core Animation's default on arm64e | `CAEnableIOSurfaceCompression` = NO (`stage.py`) |
 | language chooser instead of the login screen | a new Mac | `/var/db/.AppleSetupDone` (`stage.py`) |
+| kernel panic "CPU halt/suspend is not implemented" after some minutes at the login screen | `powerd` puts the idle Mac to sleep | `sleep-disabled` in the device tree's `/defaults`, which XNU reads itself (`tools/pi_adt.py`) |
 | administrator dialog instead of the login screen | `authd` cannot ask `diskmanagementd`, resets its database at every start, and the login request comes meanwhile | enable `com.apple.diskmanagementd` (`stage.py`) |
 | no login screen on the second boot | Apple's `dirs_cleaner` fails on HFS+ with "Invalid argument", so `/var/run/*.didRunThisBoot` stays | `rc.server` empties `/var/run` and `/tmp` |
 | "Unapproved caller" from `SecurityAgent` | it wants callers with the platform flag | 0063 |
