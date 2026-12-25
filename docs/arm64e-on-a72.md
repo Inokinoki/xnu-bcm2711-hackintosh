@@ -197,10 +197,27 @@ All three do nothing without `a72_arm64e=1`.
 | `securityd` fails, then `trustd` and signature checks hang | no `security.mac.sandbox.sentinel` | 0064 |
 | `lsd` rebuilds its database for every client | `rootless_mkdir_datavault()` (Sandbox call 261) failed when it started, which it remembers | 0064 |
 
+## The desktop
+
+With automatic login the same test system goes from power-on to the Finder desktop, with menu bar and Dock, and
+`open "/System/Library/CoreServices/Applications/About This Mac.app"` shows Apple's window (Ventura 13.5; chip and serial
+number are empty, this machine does not provide them). Same limits as above: QEMU `raspi4b` with the development QEMU,
+0063 to 0065 linked into an older CI kernel, no keyboard or mouse. Set up by hand on the test disk, not by `stage.py`:
+
+- `autoLoginUser` in `/Library/Preferences/com.apple.loginwindow` and `/etc/kcpassword` (this stores the password in a
+  form anybody can read: only for a throwaway account);
+- `/var/db/com.apple.xpc.launchd/disabled.501.plist` with all but some 30 user agents off, else they swamp the machine.
+  `launchd` reads it only when it starts;
+- the `DidSee...` settings of `com.apple.SetupAssistant` for the account;
+- `caffeinate -u -d`: otherwise the display is switched off, and without input nothing wakes it.
+
+The first login takes about half an hour under emulation: `lsd` builds the account's application database.
+
 ## Not done
 
 1. Real hardware.
 2. Keyboard and mouse for the login screen (USB, or QEMU input first).
 3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
 4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
-5. The macOS desktop after logging in: not tried.
+5. Using the desktop: needs input devices. Programs that sandbox themselves (`com.apple.security.app-sandbox`) failed when
+   started outside a login session; inside one they start.
