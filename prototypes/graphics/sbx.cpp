@@ -35,6 +35,8 @@ static int qtn_syscall(struct proc *p, int call, user_addr_t arg) {
 	case 181: { if ((e = copyin(arg, a, 16))) return e; int who = a[0] ? (int)a[0] : self, i;
 		for (i = 0; i < NRESP; i++) if (resp[i].pid == who) break; if (i == NRESP) i = nresp++ % NRESP;
 		resp[i].pid = who; resp[i].resp = (int)a[1]; return 0; }
+	case 80: case 82: case 84: case 85: case 88: return ENOATTR; /* not quarantined */
+	case 81: case 83: case 87: case 89: return 0; /* setting it has no effect */
 	case 183: case 184: case 185: case 186: case 187: return 0;
 	}
 	int b = call - 80; if (b >= 0 && b < 64 && !(logged >> b & 1)) { logged |= 1ull << b; PILOG("quarantine call %d refused", call); }

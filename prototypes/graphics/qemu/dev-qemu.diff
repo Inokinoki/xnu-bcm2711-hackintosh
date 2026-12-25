@@ -1,0 +1,203 @@
+diff --git a/hw/display/bcm2835_fb.c b/hw/display/bcm2835_fb.c
+index 820e67a..b9798d5 100644
+--- a/hw/display/bcm2835_fb.c
++++ b/hw/display/bcm2835_fb.c
+@@ -163,6 +163,14 @@ static void fb_update_display(void *opaque)
+         return;
+     }
+ 
++    /* after loadvm the console still has the size set at reset */
++    if (surface_width(surface) != s->config.xres ||
++        surface_height(surface) != s->config.yres) {
++        qemu_console_resize(s->con, s->config.xres, s->config.yres);
++        surface = qemu_console_surface(s->con);
++        s->invalidate = true;
++    }
++
+     src_width = bcm2835_fb_get_pitch(&s->config);
+     if (fb_use_offsets(&s->config)) {
+         xoff = s->config.xoffset;
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 0c1299f..6257044 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1936,6 +1936,7 @@ void arm_gt_ptimer_cb(void *opaque)
+ void arm_gt_vtimer_cb(void *opaque)
+ {
+     ARMCPU *cpu = opaque;
++    qemu_set_irq(cpu->gt_timer_outputs[GTIMER_VIRT], 0);
+ 
+     gt_recalc_timer(cpu, GTIMER_VIRT);
+ }
+diff --git a/target/arm/machine.c b/target/arm/machine.c
+index 6986915..b061df9 100644
+--- a/target/arm/machine.c
++++ b/target/arm/machine.c
+@@ -1040,6 +1040,9 @@ static int cpu_post_load(void *opaque, int version_id)
+         arm_rebuild_hflags(env);
+     }
+ 
++    if (cpu->gt_timer[GTIMER_VIRT]) {
++        timer_mod(cpu->gt_timer[GTIMER_VIRT], 1);
++    }
+     return 0;
+ }
+ 
+diff --git a/target/arm/tcg/cpu64.c b/target/arm/tcg/cpu64.c
+index 35cddba..cffa1f0 100644
+--- a/target/arm/tcg/cpu64.c
++++ b/target/arm/tcg/cpu64.c
+@@ -309,9 +309,10 @@ static void aarch64_a72_initfn(Object *obj)
+     SET_IDREG(isar, ID_ISAR3, 0x01112131);
+     SET_IDREG(isar, ID_ISAR4, 0x00011142);
+     SET_IDREG(isar, ID_ISAR5, 0x00011121);
+-    SET_IDREG(isar, ID_AA64PFR0, 0x00002222);
++    SET_IDREG(isar, ID_AA64PFR0, 0x00112222);
+     SET_IDREG(isar, ID_AA64DFR0, 0x10305106);
+-    SET_IDREG(isar, ID_AA64ISAR0, 0x00011120);
++    SET_IDREG(isar, ID_AA64ISAR0, 0x0021100110212120ull);
++    SET_IDREG(isar, ID_AA64ISAR1, 0x0000001101211010ull);
+     SET_IDREG(isar, ID_AA64MMFR0, 0x00001124);
+     cpu->isar.dbgdidr = 0x3516d000;
+     cpu->isar.dbgdevid = 0x01110f13;
+diff --git a/target/arm/tcg/pauth_helper.c b/target/arm/tcg/pauth_helper.c
+index c591c30..6810b56 100644
+--- a/target/arm/tcg/pauth_helper.c
++++ b/target/arm/tcg/pauth_helper.c
+@@ -462,6 +462,7 @@ void pauth_trap(CPUARMState *env, int target_el, uintptr_t ra)
+ 
+ static void pauth_check_trap(CPUARMState *env, int el, uintptr_t ra)
+ {
++    return; /* development only */
+     if (el < 2 && arm_is_el2_enabled(env)) {
+         uint64_t hcr = arm_hcr_el2_eff(env);
+         bool trap = !(hcr & HCR_API);
+@@ -528,6 +529,7 @@ uint64_t HELPER(pacdb)(CPUARMState *env, uint64_t x, uint64_t y)
+ 
+ uint64_t HELPER(pacga)(CPUARMState *env, uint64_t x, uint64_t y)
+ {
++    return 0; /* development only: as the guest kernel\'s emulation */
+     uint64_t pac;
+ 
+     pauth_check_trap(env, arm_current_el(env), GETPC());
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index dbf4759..10b5ecc 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -20,6 +20,9 @@
+ #include "exec/target_page.h"
+ #include "translate.h"
+ #include "translate-a64.h"
++/* development only: execute PAC instructions (keys stay disabled) whatever the ID registers say */
++static inline bool isar_feature_aa64_pauth_dec(const ARMISARegisters *id) { return true; }
++
+ #include "qemu/log.h"
+ #include "arm_ldst.h"
+ #include "semihosting/semihost.h"
+@@ -1786,7 +1789,7 @@ static bool trans_BRAZ(DisasContext *s, arg_braz *a)
+ {
+     TCGv_i64 dst;
+ 
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+ 
+@@ -1801,7 +1804,7 @@ static bool trans_BLRAZ(DisasContext *s, arg_braz *a)
+ {
+     TCGv_i64 dst, lr;
+ 
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+ 
+@@ -1823,7 +1826,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
+ {
+     TCGv_i64 dst;
+ 
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+ 
+@@ -1837,7 +1840,7 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
+ {
+     TCGv_i64 dst;
+ 
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+     dst = auth_branch_target(s, cpu_reg(s,a->rn), cpu_reg_sp(s, a->rm), !a->m);
+@@ -1851,7 +1854,7 @@ static bool trans_BLRA(DisasContext *s, arg_bra *a)
+ {
+     TCGv_i64 dst, lr;
+ 
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+     dst = auth_branch_target(s, cpu_reg(s, a->rn), cpu_reg_sp(s, a->rm), !a->m);
+@@ -1895,7 +1898,7 @@ static bool trans_ERETA(DisasContext *s, arg_reta *a)
+ {
+     TCGv_i64 dst;
+ 
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+     if (s->current_el == 0) {
+@@ -3788,7 +3791,7 @@ static bool trans_LDRA(DisasContext *s, arg_LDRA *a)
+     MemOp memop;
+ 
+     /* Load with pointer authentication */
+-    if (!dc_isar_feature(aa64_pauth, s)) {
++    if (!dc_isar_feature(aa64_pauth_dec, s)) {
+         return false;
+     }
+ 
+@@ -8149,7 +8152,7 @@ static bool trans_GMI(DisasContext *s, arg_rrr *a)
+ 
+ static bool trans_PACGA(DisasContext *s, arg_rrr *a)
+ {
+-    if (dc_isar_feature(aa64_pauth, s)) {
++    if (dc_isar_feature(aa64_pauth_dec, s)) {
+         gen_helper_pacga(cpu_reg(s, a->rd), tcg_env,
+                          cpu_reg(s, a->rn), cpu_reg_sp(s, a->rm));
+         return true;
+@@ -8256,15 +8259,15 @@ static bool gen_pacaut(DisasContext *s, arg_pacaut *a, NeonGenTwo64OpEnvFn fn)
+     return true;
+ }
+ 
+-TRANS_FEAT(PACIA, aa64_pauth, gen_pacaut, a, gen_helper_pacia)
+-TRANS_FEAT(PACIB, aa64_pauth, gen_pacaut, a, gen_helper_pacib)
+-TRANS_FEAT(PACDA, aa64_pauth, gen_pacaut, a, gen_helper_pacda)
+-TRANS_FEAT(PACDB, aa64_pauth, gen_pacaut, a, gen_helper_pacdb)
++TRANS_FEAT(PACIA, aa64_pauth_dec, gen_pacaut, a, gen_helper_pacia)
++TRANS_FEAT(PACIB, aa64_pauth_dec, gen_pacaut, a, gen_helper_pacib)
++TRANS_FEAT(PACDA, aa64_pauth_dec, gen_pacaut, a, gen_helper_pacda)
++TRANS_FEAT(PACDB, aa64_pauth_dec, gen_pacaut, a, gen_helper_pacdb)
+ 
+-TRANS_FEAT(AUTIA, aa64_pauth, gen_pacaut, a, gen_helper_autia)
+-TRANS_FEAT(AUTIB, aa64_pauth, gen_pacaut, a, gen_helper_autib)
+-TRANS_FEAT(AUTDA, aa64_pauth, gen_pacaut, a, gen_helper_autda)
+-TRANS_FEAT(AUTDB, aa64_pauth, gen_pacaut, a, gen_helper_autdb)
++TRANS_FEAT(AUTIA, aa64_pauth_dec, gen_pacaut, a, gen_helper_autia)
++TRANS_FEAT(AUTIB, aa64_pauth_dec, gen_pacaut, a, gen_helper_autib)
++TRANS_FEAT(AUTDA, aa64_pauth_dec, gen_pacaut, a, gen_helper_autda)
++TRANS_FEAT(AUTDB, aa64_pauth_dec, gen_pacaut, a, gen_helper_autdb)
+ 
+ static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
+ {
+@@ -8275,8 +8278,8 @@ static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
+     return true;
+ }
+ 
+-TRANS_FEAT(XPACI, aa64_pauth, do_xpac, a->rd, gen_helper_xpaci)
+-TRANS_FEAT(XPACD, aa64_pauth, do_xpac, a->rd, gen_helper_xpacd)
++TRANS_FEAT(XPACI, aa64_pauth_dec, do_xpac, a->rd, gen_helper_xpaci)
++TRANS_FEAT(XPACD, aa64_pauth_dec, do_xpac, a->rd, gen_helper_xpacd)
+ 
+ static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
+                          ArithTwoOp *fn, ArithTwoOp *inv_fn, bool setflags)
