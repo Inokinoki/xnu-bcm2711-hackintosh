@@ -70,6 +70,11 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None, sip0=None):
     # 64 bytes, filled by the loader from the Pi's RNG before the kernel runs
     chosen.prop('random-seed', b'\x01' * 64)
 
+    # IOPlatformUUID is a hash of these two. Without it gethostuuid() blocks for ever, and with it opendirectoryd and
+    # configd. The unique id should be the board's serial number; here it is the same for every Pi.
+    chosen.prop('chip-id', struct.pack('<I', 0x2711))
+    chosen.prop('unique-chip-id', 0x2711000000000001)
+
     if sip0 is not None:
         asmb = chosen.child('asmb')
         asmb.prop('name', 'asmb')
