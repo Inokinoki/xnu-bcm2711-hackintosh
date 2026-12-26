@@ -35,7 +35,7 @@ into the unused space between a library's header and its first section, at most 
 It changes neither the flags nor the 128 bytes below the stack pointer, which may be in use. CASP, the minimum and maximum
 operations, and accesses relative to SP stay for the kernel. A crash in a helper shows the helper's address.
 
-Half precision arithmetic (FEAT_FP16) goes through helpers in the same way: widen, compute in single precision, narrow.
+Half precision arithmetic (FEAT_FP16), UDOT, SDOT, EOR3, BCAX, XAR and FJCVTZS go through helpers, too.
 
 Only sections that the linker marked as pure instructions are touched. The page hashes are updated because the
 kernel checks pages against them; Apple's signature over the hashes is broken by that, so only kernels that do not verify
@@ -79,7 +79,7 @@ def left(w):
 def helper(w, at, back):
     """the instructions of the helper at address `at` for the instruction w, returning to `back`; None: not done"""
     if w >> 25 & 7 == 7:
-        return half_helper(w, at, back)
+        return half_helper(w, at, back) or vector_helper(w, at, back)
     return atomic_helper(w, at, back)
 
 
@@ -266,6 +266,93 @@ def half_helper(w, at, back):
     return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
 
 
+def vector_helper(w, at, back):
+    """like helper(), for UDOT, SDOT, EOR3, BCAX, XAR, FJCVTZS and more half precision instructions"""
+    rd, rn, rm, ra = w & 31, w >> 5 & 31, w >> 16 & 31, w >> 10 & 31
+    q = w & 1 << 30
+    a, b, c, d = [x for x in range(16, 32) if x not in (rd, rn, rm, ra, rm & 15)][:4]
+    out = [0xADBA0000 | b << 10 | 31 << 5 | a, 0xAD0103E0 | d << 10 | c]
+    low = lambda dst, src, i=0: 0x5E000400 | (i << 2 | 2) << 16 | src << 5 | dst    # mov Hdst, Vsrc.h[i]
+    s_h = lambda dst, src: 0x1EE24000 | src << 5 | dst                              # fcvt Sdst, Hsrc
+    h_s = lambda dst, src: 0x1E23C000 | src << 5 | dst                              # fcvt Hdst, Ssrc
+    three = lambda op, dst, x, y: op | y << 16 | x << 5 | dst
+    half = (w >> 11 & 1) << 2 | (w >> 21 & 1) << 1 | w >> 20 & 1                    # index of a half precision element
+
+    if w & 0x9FE0FC00 == 0x0E809400 or w & 0x9FC0F400 == 0x0F80E000:                # SDOT, UDOT; by element
+        if w >> 24 & 1:
+            out.append(0x4E040400 | ((w >> 11 & 1) << 1 | w >> 21 & 1) << 19 | rm << 5 | c)     # dup Vc.4s, Vm.s[i]
+            rm = c
+        u = w & 1 << 29
+        out += [three(0x0E20C000 | u, a, rn, rm), 0x4E602800 | u | a << 5 | a]      # umull, uaddlp
+        if q:
+            out += [three(0x4E20C000 | u, b, rn, rm), 0x4E602800 | u | b << 5 | b]
+        out += [three(0x4EA0BC00, a, a, b if q else a), three(0x4EA08400 if q else 0x0EA08400, rd, rd, a)]  # addp, add
+    elif w & 0xFFE08000 == 0xCE000000:                                              # EOR3
+        out += [three(0x6E201C00, a, rm, ra), three(0x6E201C00, rd, rn, a)]
+    elif w & 0xFFE08000 == 0xCE200000:                                              # BCAX
+        out += [three(0x4E601C00, a, rm, ra), three(0x6E201C00, rd, rn, a)]
+    elif w & 0xFFE00000 == 0xCE800000:                                              # XAR
+        out += [three(0x6E201C00, a, rn, rm)]
+        if ra or w >> 15 & 1:
+            by = w >> 10 & 63
+            out += [0x6F000400 | (128 - by) << 16 | a << 5 | b, 0x6F005400 | (128 - by) << 16 | a << 5 | b]     # ushr, sli
+            a = b
+        out += [three(0x4EA01C00, rd, a, a)]
+        a = out[0] & 31
+    elif w & 0xFFFFFC00 == 0x1E7E0000:                                              # FJCVTZS Wd, Dn; sets the flags
+        x, y, z = [i for i in range(9, 18) if i != rd][:3]
+        out = [0xA9B40000 | y << 10 | 31 << 5 | x, 0xF9000BE0 | z, 0x3D800BE0 | a,  # stp; str z, [sp, #16]; str qa, [sp, #32]
+               0x9E780000 | rn << 5 | x,                                            # fcvtzs x, Dn: right if below 2^63
+               0x9E660000 | rn << 5 | y,                                            # fmov y, Dn
+               0xD374F800 | y << 5 | z,                                             # ubfx z, y, #52, #11
+               0xF110F81F | z << 5,                                                 # cmp z, #1086
+               0x54000003 | 9 << 5,                                                 # b.lo over the next 8
+               0xD110CC00 | z << 5 | z,                                             # sub z, z, #1075
+               0x9240CC00 | y << 5 | x, 0xB24C0000 | x << 5 | x,                    # the mantissa
+               0xF100FC1F | z << 5,                                                 # cmp z, #63
+               0x9AC02000 | z << 16 | x << 5 | x, 0x9A9F9000 | x << 5 | x,          # lsl x, x, z; csel x, x, xzr, ls
+               0xB6000000 | 31 << 19 | 2 << 5 | y,                                  # tbz y, #63, over the next
+               0xCB0003E0 | x << 16 | x,                                            # neg x, x
+               0x1E620000 | x << 5 | a, 0x9E660000 | a << 5 | z,                    # was it exact? scvtf Da, Wx; fmov z, Da
+               0xCA000000 | y << 16 | z << 5 | z, 0xF100001F | z << 5,              # eor z, z, y; cmp z, #0
+               0x1A9F07E0 | z, 0x6A00001F | z << 16 | z << 5]                       # cset z, ne; tst z, z
+        if rd != 31:
+            out.append(0x2A0003E0 | x << 16 | rd)
+        out += [0x3DC00BE0 | a, 0xF9400BE0 | z, 0xA8CC0000 | y << 10 | 31 << 5 | x]
+        return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+    elif w & 0xFFC0F400 in (0x5F009000, 0x5F001000, 0x5F005000):                    # FMUL, FMLA, FMLS Hd, Hn, Vm.h[i]
+        out += [low(b, rm & 15, half), s_h(b, b), s_h(a, rn), s_h(c, rd),
+                three(0x5F800000 | w & 0xF000, c, a, b), h_s(rd, c)]
+    elif w & 0x9FC0F400 in (0x0F800000, 0x0F804000, 0x2F808000, 0x2F80C000):   # FMLAL(2), FMLSL(2) by element
+        high = w >> 29 & 1
+        if high != w >> 15 & 1:
+            return None
+        out += [low(b, rm & 15, half), s_h(b, b)]
+        if high and not q:
+            out += [0x0E0C0400 | rn << 5 | a, 0x0E217800 | a << 5 | a]          # dup Va.2s, Vn.s[1]
+        else:
+            out += [(0x4E217800 if high else 0x0E217800) | rn << 5 | a]
+        out += [three(0x0F801000 | q | w & 0x4000, rd, a, b)]
+    elif w & 0xFFFFFC00 == 0x5E30D800:                                              # FADDP Hd, Vn.2h
+        out += [0x0E217800 | rn << 5 | a, 0x7E30D800 | a << 5 | a, h_s(rd, a)]
+    elif w & 0xFFFE0000 == 0x9EE20000 and w >> 10 & 63 == 0:                        # SCVTF, UCVTF Hd, Xn: rounds twice
+        out += [0x9E620000 | w & 1 << 16 | rn << 5 | a, 0x1E63C000 | a << 5 | rd]
+    elif w & 0x9FFFFC00 in (0x0EF9D800, 0x2EF9D800):                                # FRECPE, FRSQRTE: a better estimate
+        base = 0x4EA1D800 | w & 1 << 29
+        out += [0x0E217800 | rn << 5 | a, base | a << 5 | a]
+        if q:
+            out += [0x4E217800 | rn << 5 | b, base | b << 5 | b]
+        out += [0x0E216800 | a << 5 | a]
+        if q:
+            out += [0x4E216800 | b << 5 | a]
+        out += [three(0x4EA01C00 if q else 0x0EA01C00, rd, a, a)]
+    else:
+        return None
+    a, b, c, d = out[0] & 31, out[0] >> 10 & 31, out[1] & 31, out[1] >> 10 & 31
+    out += [0xAD4103E0 | d << 10 | c, 0xACC60000 | b << 10 | 31 << 5 | a]
+    return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+
+
 def rewrite(w):
     """instructions (uint32 array) -> (new array, {name: how many})"""
     out, stats = w.copy(), {}
@@ -374,7 +461,7 @@ def place_helpers(sites, caves):
     caves.sort(key=lambda c: c[0])
     starts = [c[0] for c in caves]
     reach = (1 << 27) - 4096
-    longest = 72
+    longest = 112
     # below[i], above[i]: the nearest cave with room at or before, at or after i - 1 and i (paths get shorter with use)
     below, above = list(range(len(caves) + 1)), list(range(len(caves) + 1))
 
@@ -452,7 +539,10 @@ def main():
             half = (((new & u(0x7F600000)) == u(0x1E600000)) & ((new & u(0x00800000)) != 0)) | \
                 ((new & u(0xFFC00000)) == u(0x1FC00000)) | ((new & u(0x9F60C400)) == u(0x0E400400)) | \
                 ((new & u(0x9F7E0C00)) == u(0x0E780800)) | ((new & u(0xDFFFFC00)) == u(0x5E79D800)) | \
-                ((new & u(0xBFC00400)) == u(0x0F000000))
+                ((new & u(0xBFC00400)) == u(0x0F000000)) | ((new & u(0xFF000000)) == u(0xCE000000)) | \
+                ((new & u(0xFFFFFC00)) == u(0x1E7E0000)) | ((new & u(0x9FE0FC00)) == u(0x0E809400)) | \
+                ((new & u(0x9F800400)) == u(0x0F800000)) | ((new & u(0xFF800400)) == u(0x5F000000)) | \
+                ((new & u(0xFFFFFC00)) == u(0x5E30D800)) | ((new & u(0xFFFEFC00)) == u(0x9EE20000))
             for i in np.nonzero((atomic | half) & code)[0].tolist():
                 sites.append((address + at - off + 4 * i, f, at + 4 * i, int(new[i])))
             changed = np.nonzero(old != new)[0]

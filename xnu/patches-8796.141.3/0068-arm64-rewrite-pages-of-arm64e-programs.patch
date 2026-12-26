@@ -11,13 +11,18 @@ signature. Boot argument a72_rewrite=0 turns it off.
 libcorecrypto checks its own code: the shared cache must have been treated with tools/apfs/rewrite_arm64e.py --write, or
 macOS stops in its self test (cc_fips_test).
 
+Also emulates FJCVTZS (JavaScript) and SDOT/UDOT.
 
 diff --git a/osfmk/arm64/a72_emulate.c b/osfmk/arm64/a72_emulate.c
-index 60f2eda..44fc537 100644
+index 60f2eda..1e18317 100644
 --- a/osfmk/arm64/a72_emulate.c
 +++ b/osfmk/arm64/a72_emulate.c
-@@ -15,6 +15,9 @@
-  * Not emulated: FP16, dot product, SQRDMLAH, FCMA, FHM, FRINTTS, JSCVT, BF16, I8MM, and
+@@ -12,9 +12,12 @@
+  * POINTER AUTHENTICATION IS NOT PROVIDED: signing and authenticating leave the pointer as
+  * it is, so a corrupted pointer is used as is.
+  *
+- * Not emulated: FP16, dot product, SQRDMLAH, FCMA, FHM, FRINTTS, JSCVT, BF16, I8MM, and
++ * Not emulated: FP16, SQRDMLAH, FCMA, FHM, FRINTTS, BF16, I8MM, and
   * Apple's private registers and instructions.
   *
 + * Where one ARMv8.0 instruction does the same, the whole page is rewritten in memory at the
@@ -26,10 +31,61 @@ index 60f2eda..44fc537 100644
   * No kernel headers and no floating point here: tests/a72-compat builds this file for Linux.
   */
  #include <arm64/a72_emulate.h>
-@@ -621,9 +624,55 @@ emulate_crypto(a72_state_t *st, uint32_t w)
+@@ -621,11 +624,108 @@ emulate_crypto(a72_state_t *st, uint32_t w)
  	return done(st);
  }
  
++/* ---- JavaScript number conversion, dot product ---- */
++
++static a72_result_t
++emulate_convert(a72_state_t *st, uint32_t w)
++{
++	const unsigned int rd = FIELD(w, 0, 5);
++	uint64_t (*const q)[2] = st->q;
++
++	/* FJCVTZS Wd, Dn: the integer part modulo 2^32; Z: nothing was lost */
++	if ((w & 0xfffffc00u) == 0x1e7e0000u) {
++		const uint64_t bits = q[FIELD(w, 5, 5)][0];
++		const uint64_t mantissa = (bits & 0xfffffffffffffull) | 1ull << 52;
++		const int shift = (int)((bits >> 52) & 0x7ff) - 1075;
++		uint64_t value = 0;
++		bool exact = false;
++
++		if (shift >= 0) {               /* 2^52 and more, infinity, not a number */
++			value = shift < 32 ? mantissa << shift : 0;
++		} else if (shift > -53) {
++			value = mantissa >> -shift;
++			exact = value << -shift == mantissa && value <= 0x7fffffffu + (bits >> 63);
++		} else {
++			exact = bits == 0;      /* not -0 */
++		}
++		reg_set(st, rd, (uint32_t)(bits >> 63 ? 0 - value : value));
++		st->nzcv = exact ? 0x40000000u : 0;
++		return done(st);
++	}
++	/* SDOT, UDOT Vd.4s, Vn.16b, Vm.16b or Vm.4b[i], and the 64-bit forms */
++	if ((w & 0x9fe0fc00u) == 0x0e809400u || (w & 0x9fc0f400u) == 0x0f80e000u) {
++		const unsigned int lanes = (w & (1u << 30)) ? 4 : 2, rm = FIELD(w, 16, 5);
++		const bool element = (w >> 24) & 1;
++		const unsigned int index = FIELD(w, 11, 1) << 1 | FIELD(w, 21, 1);
++		const vec_t n = {{q[FIELD(w, 5, 5)][0], q[FIELD(w, 5, 5)][1]}}, m = {{q[rm][0], q[rm][1]}};
++		vec_t d = {{q[rd][0], q[rd][1]}};
++
++		for (unsigned int i = 0; i < 4; i++) {
++			for (unsigned int j = 0; i < lanes && j < 4; j++) {
++				const uint8_t x = n.b[4 * i + j], y = m.b[4 * (element ? index : i) + j];
++
++				d.s[i] += (w & (1u << 29)) ? (uint32_t)x * y : (uint32_t)((int8_t)x * (int8_t)y);
++			}
++			d.s[i] = i < lanes ? d.s[i] : 0;
++		}
++		st->q[rd][0] = d.d[0];
++		st->q[rd][1] = d.d[1];
++		return done(st);
++	}
++	return A72_EMULATE_UNKNOWN;
++}
++
 +/* ---- one-for-one replacements ---- */
 +
 +uint32_t
@@ -80,8 +136,11 @@ index 60f2eda..44fc537 100644
 +		return A72_EMULATE_DONE;
 +	}
  	static a72_result_t (*const groups[])(a72_state_t *, uint32_t) = {
- 		emulate_pac, emulate_atomic, emulate_flags, emulate_system, emulate_crypto,
+-		emulate_pac, emulate_atomic, emulate_flags, emulate_system, emulate_crypto,
++		emulate_pac, emulate_atomic, emulate_flags, emulate_system, emulate_crypto, emulate_convert,
  	};
+ 
+ 	for (unsigned int i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
 diff --git a/osfmk/arm64/a72_emulate.h b/osfmk/arm64/a72_emulate.h
 index 22b36b5..b3aedab 100644
 --- a/osfmk/arm64/a72_emulate.h
