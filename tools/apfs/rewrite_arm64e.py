@@ -18,6 +18,8 @@ where pointer authentication does nothing:
   LDAPR                             LDAR (ordered more strictly)
   LDAPUR, STLUR with offset 0       LDAR, STLR
 
+libcorecrypto.dylib is left alone: its self test compares its code with a fingerprint, and launchd stops when that fails.
+
 Atomic instructions (LDADD, CAS, SWP, ...) need a loop and stay as they are. Only sections that the linker marked as
 pure instructions are touched. The page hashes are updated because the kernel checks pages against them; Apple's
 signature over the hashes is broken by that, so only kernels that do not verify it accept the file.
@@ -30,6 +32,7 @@ import numpy as np
 
 PURE_INSTRUCTIONS = 0x80000000
 CHUNK = 1 << 20  # instructions at a time
+UNTOUCHED = (b'/usr/lib/system/libcorecrypto.dylib',)
 
 
 def u(x):
@@ -128,7 +131,10 @@ def text_sections(files):
     main = files[0]
     table, count = struct.unpack('<II', main.read(0x1C0, 8))
     for i in range(count):
-        f, h = find(struct.unpack('<Q', main.read(table + 32 * i, 8))[0])
+        address, _, _, name = struct.unpack('<QQQI', main.read(table + 32 * i, 28))
+        if main.read(name, 1024).split(b'\0')[0] in UNTOUCHED:
+            continue
+        f, h = find(address)
         if f is None:
             sys.exit('a file of the cache is missing')
         ncmds, size = struct.unpack('<II', f.read(h + 16, 8))
