@@ -1,13 +1,13 @@
 /*
  * BCM2711 loader entry. QEMU's raspi4b (and the Pi firmware) start the image
  * at 0x80000 with x0 = DTB; the kernel wants EL1 with the MMU and caches off.
- * Every core drops EL3/EL2 -> EL1 here. Core 0 then runs loader_main(); cores 1-3
+ * Every core drops EL3 or EL2 -> EL1 here. Core 0 then runs loader_main(); cores 1-3
  * wait in a holding pen until the kernel writes an entry address for them into
  * cpu_release[n] (the ADT's "cpu-release-addr") and sends an event.
  *
  * How the secondary cores get here: QEMU starts all four cores at the ELF entry;
- * the Pi firmware's armstub keeps cores 1-3 in its own spin table (0xd8 + 8 * n)
- * until loader_main() writes _start there (they arrive in EL2).
+ * the armstub (armstub.S on the card) keeps cores 1-3 in its spin table (0xd8 + 8 * n)
+ * until loader_main() writes _start there.
  */
 	.section .text.start, "ax"
 	.globl _start
@@ -40,13 +40,20 @@ cpu_release:
 	cmp	x1, #3
 	b.ne	.Lel2
 
-	/* EL3 -> EL2: non-secure, AArch64 lower levels, HVC enabled */
-	mov	x1, #((1 << 10) | (1 << 8) | (1 << 0))	/* SCR_EL3: RW, HCE, NS */
+	/*
+	 * EL3 -> secure EL1. The kernel takes its timer as a FIQ and sets up the groups of the GIC, which only the
+	 * secure side may do on hardware. (There is no secure EL2 on this CPU.)
+	 */
+	mov	x1, #((1 << 10) | (3 << 4))	/* SCR_EL3: RW, RES1; not NS */
 	msr	scr_el3, x1
-	mov	x1, #0x3c9			/* EL2h, DAIF masked */
+	msr	cptr_el3, xzr
+	ldr	x1, =0x30d00800			/* SCTLR_EL1 RES1 bits, M=C=I=0 */
+	msr	sctlr_el1, x1
+	mov	x1, #0x3c5			/* EL1h, DAIF masked */
 	msr	spsr_el3, x1
-	adr	x1, .Lel2
+	adr	x1, .Lel1
 	msr	elr_el3, x1
+	isb
 	eret
 
 .Lel2:

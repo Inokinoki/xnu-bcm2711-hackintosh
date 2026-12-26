@@ -47,9 +47,8 @@ The points where hardware differs from QEMU, in the order they will bite. Items 
 until tried on a board.
 
 1. **GIC security state (largest unknown).** xnu takes the timer as a FIQ in group 0. The stock firmware stub hands
-   over in non-secure EL2, where group 0 is not reachable. Recommended: install our loader as the `armstub=` so it
-   starts in EL3, and keep the kernel in secure EL1; that matches the register layout the driver already assumes.
-   Fallback: move the timer to the IRQ path in the kernel.
+   over in non-secure EL2, where group 0 is not reachable. `loader/armstub.S` replaces it and starts the loader in EL3,
+   which goes to secure EL1. Works on QEMU; not tried on a board. Step by step: [first-hardware-boot.md](first-hardware-boot.md).
 2. **GPU memory hole.** The firmware reserves the top of the first 1 GiB for the VideoCore, and the 2 GiB layout's RAM
    window would overlap it. `MEM=HW` (`tools/pi4-qemu-boot.sh`) is the hardware-safe layout: RAM `0x10000000`-
    `0x27000000` (368 MiB, `hw.memsize` 385875968), payload at `0x27000000`, RAM ends at 688 MiB. It boots the full

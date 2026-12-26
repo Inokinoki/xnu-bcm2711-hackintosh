@@ -5,6 +5,7 @@
  */
 #include <stdint.h>
 #include "payload.h"
+#include "font.h"
 
 #define MMIO_BASE	0xfe000000UL
 #define AUX_ENABLES	(MMIO_BASE + 0x215004)
@@ -69,9 +70,36 @@ static void uart_init(void)
 	mmio_w(AUX_MU_CNTL, 3);
 }
 
+/* the framebuffer, once there is one: the log also goes there, for a Pi without a serial adapter */
+static volatile uint32_t *screen;
+static uint32_t screen_pitch, screen_x, screen_y;	/* bytes; characters of 16x16 pixels */
+#define FB_WIDTH	1024
+#define FB_HEIGHT	768
+
+static void screen_putc(char c)
+{
+	if (!screen || c == '\r')
+		return;
+	if (c == '\n' || screen_x == FB_WIDTH / 16) {
+		screen_x = 0;
+		screen_y = (screen_y + 1) % (FB_HEIGHT / 16);
+		if (c == '\n')
+			return;
+	}
+	const uint8_t *glyph = font[c < 32 || c > 126 ? 0 : c - 32];
+	for (uint32_t y = 0; y < 16; y++) {
+		volatile uint32_t *row = screen + ((screen_y * 16 + y) * screen_pitch) / 4 + screen_x * 16;
+		for (uint32_t x = 0; x < 16; x++)
+			row[x] = glyph[y / 2] >> (x / 2) & 1 ? 0x00ffffff : 0x00203060;
+	}
+	screen_x++;
+}
+
 static void uart_putc(char c)
 {
-	while (!(mmio_r(AUX_MU_LSR) & 0x20)) ;
+	screen_putc(c);
+	/* bounded: without the UART's clock it never gets ready */
+	for (int i = 0; !(mmio_r(AUX_MU_LSR) & 0x20) && i < 1000000; i++) ;
 	mmio_w(AUX_MU_IO, (uint8_t)c);
 }
 
@@ -216,9 +244,6 @@ static void gic_init(void)
 #define MBOX_STATUS0	(MBOX_BASE + 0x18)
 #define MBOX_WRITE	(MBOX_BASE + 0x20)
 #define MBOX_STATUS1	(MBOX_BASE + 0x38)
-#define FB_WIDTH	1024
-#define FB_HEIGHT	768
-
 static volatile uint32_t mbox_msg[32] __attribute__((aligned(16)));
 
 static int mbox_call(void)
@@ -270,8 +295,25 @@ typedef void (*kernel_entry_t)(uint64_t boot_args_pa);
 void loader_main(uint64_t dtb)
 {
 	(void)dtb;
+	uint64_t fb = 0;
+	uint32_t pitch = 0;
+
 	uart_init();
+	if (fb_init(&fb, &pitch)) {
+		for (uint32_t y = 0; y < FB_HEIGHT; y++)
+			for (uint32_t x = 0; x < FB_WIDTH; x++)
+				((volatile uint32_t *)fb)[y * pitch / 4 + x] = 0x00203060;
+		screen_pitch = pitch;
+		screen = (volatile uint32_t *)fb;
+	}
 	uart_puts("\n[loader] PIXNU loader, BCM2711\n");
+	{
+		uint64_t midr, hz;
+
+		__asm__ volatile("mrs %0, midr_el1; mrs %1, cntfrq_el0" : "=r"(midr), "=r"(hz));
+		uart_line("cpu", midr);
+		uart_line("timer_hz", hz);
+	}
 
 	const struct payload *p = (const struct payload *)PAYLOAD_PA;
 	if (!magic_ok(p->magic)) {
@@ -318,20 +360,16 @@ void loader_main(uint64_t dtb)
 	ba->memSize = p->mem_size;
 	ba->topOfKernelData = top;
 	ba->Video.v_display = 0;		/* 0 = text mode: the kernel prints its console on the framebuffer */
-	{
-		uint64_t fb;
-		uint32_t pitch;
-		if (fb_init(&fb, &pitch)) {
-			ba->Video.v_baseAddr = fb;
-			ba->Video.v_rowBytes = pitch;
-			ba->Video.v_width = FB_WIDTH;
-			ba->Video.v_height = FB_HEIGHT;
-			ba->Video.v_depth = 32;
-			uart_line("framebuffer", fb);
-			uart_line("fb_pitch", pitch);
-		} else {
-			uart_puts("[loader] no framebuffer from the firmware\n");
-		}
+	if (fb) {
+		ba->Video.v_baseAddr = fb;
+		ba->Video.v_rowBytes = pitch;
+		ba->Video.v_width = FB_WIDTH;
+		ba->Video.v_height = FB_HEIGHT;
+		ba->Video.v_depth = 32;
+		uart_line("framebuffer", fb);
+		uart_line("fb_pitch", pitch);
+	} else {
+		uart_puts("[loader] no framebuffer from the firmware\n");
 	}
 	ba->machineType = 0;
 	ba->deviceTreeP = adt_pa - pa_of_va;	/* xnu reads it with the MMU on: a VA */

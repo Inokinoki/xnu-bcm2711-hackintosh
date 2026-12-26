@@ -10,10 +10,10 @@ Not tested on hardware. Nothing in macOS uses it yet: that takes a Metal driver.
 
 diff --git a/iokit/Kernel/arm/BCM2711V3D.cpp b/iokit/Kernel/arm/BCM2711V3D.cpp
 new file mode 100644
-index 0000000..127b3e7
+index 0000000..d6b6926
 --- /dev/null
 +++ b/iokit/Kernel/arm/BCM2711V3D.cpp
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,913 @@
 +/*
 + * The GPU of the Raspberry Pi 4 (BCM2711, VideoCore VI: V3D 4.2), a72_arm64e=1 only: power, address space, buffers,
 + * and jobs for its render, compute and texture formatting units.
@@ -284,7 +284,8 @@ index 0000000..127b3e7
 +	IODelay(10);
 +	wr(pm, PM_GRAFX, PM_PASSWORD | (rd(pm, PM_GRAFX) & 0xffffffu) | PM_V3DRSTN);
 +	IODelay(10);
-+	if (!bridges(true)) {
++	/* generation 4? QEMU answers 0 here, and aborts accesses to most other registers */
++	if (!bridges(true) || (rd(hub, HUB_IDENT1) & 15) != 4) {
 +		return false;
 +	}
 +	/* no interrupts: jobs are polled */
@@ -700,7 +701,7 @@ index 0000000..127b3e7
 +	bzero(scratch->getBytesNoCopy(), kPage);
 +
 +	if (!clockOn() || !reset()) {
-+		IOLog("V3D: the GPU cannot be switched on\n");
++		IOLog("V3D: no GPU, or it cannot be switched on\n");
 +		return false;
 +	}
 +	/* "V3D" and the generation */

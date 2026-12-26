@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble a Raspberry Pi 4 SD card image: a FAT32 boot partition and the HFS+ root.
 
-  mksdimage.py OUT.img --root root.img --boot NAME=FILE [--boot NAME=FILE ...]
+  mksdimage.py OUT.img [--root root.img] --boot NAME=FILE [--boot NAME=FILE ...]
                        [--boot-size 128M] [--pad-pow2]
 
   MBR partition 1: FAT32 (LBA), the files the Pi firmware reads (start4.elf, config.txt, kernel8.img, ...)
@@ -159,7 +159,7 @@ def build_fat32(files, size_bytes, label='BCM2711BOOT'):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('out')
-    ap.add_argument('--root', required=True, help='HFS+ root volume image (partition 2)')
+    ap.add_argument('--root', help='HFS+ root volume image (partition 2); without it there is only partition 1')
     ap.add_argument('--boot', action='append', default=[], metavar='NAME=FILE')
     ap.add_argument('--boot-size', default='128M')
     ap.add_argument('--pad-pow2', action='store_true')
@@ -171,7 +171,7 @@ def main():
         if not path:
             sys.exit('--boot wants NAME=FILE: ' + spec)
         files.append((name, open(path, 'rb').read()))
-    root = open(a.root, 'rb').read()
+    root = open(a.root, 'rb').read() if a.root else b''
     boot_sectors = parse_size(a.boot_size) // SEC
     boot = build_fat32(files, boot_sectors * SEC)
     root_start = ALIGN + boot_sectors
@@ -182,7 +182,8 @@ def main():
     def part(i, boot_flag, typ, start, count):
         struct.pack_into('<B3sB3sII', mbr, 446 + 16 * i, boot_flag, b'\xfe\xff\xff', typ, b'\xfe\xff\xff', start, count)
     part(0, 0x80, 0x0c, ALIGN, boot_sectors)
-    part(1, 0x00, 0xaf, root_start, root_sectors)
+    if root:
+        part(1, 0x00, 0xaf, root_start, root_sectors)
     struct.pack_into('<I', mbr, 440, 0x4d42b0a5)
     mbr[510:512] = b'\x55\xaa'
 
