@@ -33,7 +33,7 @@ into the unused space between a library's header and its first section, at most 
   mov Wt, a; ldr c, [sp, #16]; ldp a, b, [sp], #160; b back
 
 It changes neither the flags nor the 128 bytes below the stack pointer, which may be in use. CASP, the minimum and maximum
-operations, and accesses relative to SP stay for the kernel. A crash in a helper shows the helper's address.
+operations, and accesses relative to SP stay for the kernel, and so do instructions that find no room for a helper (LAST). A crash in a helper shows the helper's address.
 
 Half precision arithmetic (FEAT_FP16), UDOT, SDOT, EOR3, BCAX, XAR and FJCVTZS go through helpers, too.
 
@@ -44,11 +44,14 @@ it accept the file.
 import bisect
 import hashlib
 import hmac
+import itertools
 import struct
 import sys
 
 import numpy as np
 
+# there is not enough room for the helpers of all libraries; these come last
+LAST = ('VideoToolbox', 'libBNNS.dylib', 'WebCore', 'WebKit', 'JavaScriptCore')
 PURE_INSTRUCTIONS = 0x80000000
 CHUNK = 1 << 20  # instructions at a time
 
@@ -119,7 +122,7 @@ def atomic_helper(w, at, back):
             out.append(mov | a << 16 | rt)
     out.append(0xF9400BE0 | c)                              # ldr c, [sp, #16]
     out.append(0xA8CA0000 | b << 10 | 31 << 5 | a)          # ldp a, b, [sp], #160
-    out.append(0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF))
+    out.append(branch(at + 4 * len(out), back))
     return out
 
 
@@ -176,7 +179,7 @@ def half_helper(w, at, back):
         out = [0x0F008400 | (half >> 5 & 7) << 16 | (half & 31) << 5 | rd,    # movi Vd.4h, #low
                0x0F00B400 | (half >> 13) << 16 | (half >> 8 & 31) << 5 | rd,       # orr Vd.4h, #high, lsl #8
                low(rd, rd)]
-        return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+        return out + [branch(at + 4 * len(out), back)]
     elif w & 0xFFFE7C00 == 0x1EE04000:                                                  # FMOV, FABS, FNEG, FSQRT
         kind = w >> 15 & 3
         if kind == 0:
@@ -191,10 +194,10 @@ def half_helper(w, at, back):
             if rd == 31:
                 return None
             out = [0x0E023C00 | rn << 5 | rd]
-            return out + [0x14000000 | (back - (at + 4) >> 2 & 0x3FFFFFF)]
+            return out + [branch(at + 4, back)]
         if kind == 7:                                                                   # FMOV Hd, Wn
             out = [0x1E270000 | rn << 5 | rd, low(rd, rd)]
-            return out + [0x14000000 | (back - (at + 8) >> 2 & 0x3FFFFFF)]
+            return out + [branch(at + 8, back)]
         if kind in (2, 3):                                                              # SCVTF, UCVTF Hd, Rn
             if w >> 31:
                 return None                                                             # 64 bits would round twice
@@ -263,7 +266,7 @@ def half_helper(w, at, back):
         return None
     out += [0xAD4103E0 | d << 10 | c,                       # ldp qc, qd, [sp, #32]
             0xACC60000 | b << 10 | 31 << 5 | a]             # ldp qa, qb, [sp], #192
-    return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+    return out + [branch(at + 4 * len(out), back)]
 
 
 def vector_helper(w, at, back):
@@ -319,7 +322,7 @@ def vector_helper(w, at, back):
         if rd != 31:
             out.append(0x2A0003E0 | x << 16 | rd)
         out += [0x3DC00BE0 | a, 0xF9400BE0 | z, 0xA8CC0000 | y << 10 | 31 << 5 | x]
-        return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+        return out + [branch(at + 4 * len(out), back)]
     elif w & 0xFFC0F400 in (0x5F009000, 0x5F001000, 0x5F005000):                    # FMUL, FMLA, FMLS Hd, Hn, Vm.h[i]
         out += [low(b, rm & 15, half), s_h(b, b), s_h(a, rn), s_h(c, rd),
                 three(0x5F800000 | w & 0xF000, c, a, b), h_s(rd, c)]
@@ -350,7 +353,7 @@ def vector_helper(w, at, back):
         return None
     a, b, c, d = out[0] & 31, out[0] >> 10 & 31, out[1] & 31, out[1] >> 10 & 31
     out += [0xAD4103E0 | d << 10 | c, 0xACC60000 | b << 10 | 31 << 5 | a]
-    return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+    return out + [branch(at + 4 * len(out), back)]
 
 
 def rewrite(w):
@@ -446,6 +449,8 @@ def text_sections(files, caves, crypto):
                         crypto[head[s:s + 16].rstrip(b'\0')] = (*find(address), n)
                     if struct.unpack_from('<I', head, s + 64)[0] & PURE_INSTRUCTIONS and n >= 4:
                         g, off = find(address)
+                        if name.decode().split('/')[-1] in LAST:
+                            crypto.setdefault('last', []).append((address, address + n))
                         yield address, g, off, n & ~3
                 if text and first < 1 << 63:
                     start, end = header + 32 + size + 31 & ~15, first
@@ -456,20 +461,19 @@ def text_sections(files, caves, crypto):
             q += length
 
 
-def place_helpers(sites, caves):
-    """yield (site, helper address, file, offset, instructions) for each atomic instruction that gets a helper"""
-    caves.sort(key=lambda c: c[0])
-    starts = [c[0] for c in caves]
-    reach = (1 << 27) - 4096
-    longest = 112
-    # below[i], above[i]: the nearest cave with room at or before, at or after i - 1 and i (paths get shorter with use)
-    below, above = list(range(len(caves) + 1)), list(range(len(caves) + 1))
+class Finder:
+    """the nearest cave with at least `need` bytes left; caves only ever get fuller"""
 
-    def find(links, i, step):
-        path = []
-        while 0 < i <= len(caves) if links is below else i < len(caves):
-            k = i - 1 if links is below else i
-            if caves[k][1] - caves[k][0] >= longest:
+    def __init__(self, caves, need):
+        self.caves, self.need, self.starts = caves, need, [c[0] for c in caves]
+        # where to look on from boundary i, downwards and upwards; the paths get shorter with use
+        self.links = {-1: list(range(len(caves) + 1)), 1: list(range(len(caves) + 1))}
+
+    def walk(self, i, step):
+        links, path = self.links[step], []
+        while 0 < i if step < 0 else i < len(self.caves):
+            at, end, _, _ = self.caves[i - 1 if step < 0 else i]
+            if end - at >= self.need:
                 break
             path.append(i)
             i = links[i] if links[i] != i else i + step
@@ -477,22 +481,42 @@ def place_helpers(sites, caves):
             links[j] = i
         return i
 
-    for site in sites:
-        address, _, _, w = site
-        if helper(w, 0, 0) is None:
-            continue
-        i = bisect.bisect(starts, address)
-        lo, hi = find(below, i, -1) - 1, find(above, i, 1)
-        d1 = address - caves[lo][0] if lo >= 0 else reach
-        d2 = caves[hi][0] - address if hi < len(caves) else reach
-        if min(d1, d2) >= reach:
-            continue
-        cave = caves[lo if d1 < d2 else hi]
-        at, _, f, off = cave
-        code = helper(w, at, address + 4)
+    def nearest(self, address):
+        i = bisect.bisect(self.starts, address)
+        found = [self.caves[k] for k in (self.walk(i, -1) - 1, self.walk(i, 1)) if 0 <= k < len(self.caves)]
+        found = [c for c in found if abs(c[0] - address) < (1 << 27) - 4096]    # the reach of a branch
+        return min(found, key=lambda c: abs(c[0] - address), default=None)
+
+
+def place_helpers(sites, caves, longest):
+    """yield (site, address to branch to, [(file, offset, instructions)]) for each instruction that gets a helper; if
+    there is no room for it within reach, two branches there lead to one farther away and back"""
+    big, small = Finder(caves, longest), Finder(caves, 8)
+
+    def take(cave, code):
+        out = cave[2], cave[3], code
         cave[0] += 4 * len(code)
         cave[3] += 4 * len(code)
-        yield site, at, f, off, code
+        return out
+
+    for site in sites:
+        address, _, _, w = site
+        cave = big.nearest(address)
+        if cave:
+            at = cave[0]
+            yield site, at, [take(cave, helper(w, at, address + 4))]
+            continue
+        relay = small.nearest(address)
+        cave = relay and big.nearest(relay[0])
+        if cave:
+            via, at = relay[0], cave[0]
+            code = helper(w, at, via + 4)
+            # the caves cannot be the same one: this one has no room for a helper
+            yield site, via, [take(relay, [branch(via, at), branch(via + 4, address + 4)]), take(cave, code)]
+
+
+def branch(at, to):
+    return 0x14000000 | (to - at >> 2 & 0x3FFFFFF)
 
 
 def main():
@@ -576,17 +600,29 @@ def main():
             x.seek(off)
             return hmac.new(bytes(1), x.read(n), hashlib.sha256).digest()
 
-    helpers = used = halves = 0
-    for (address, f, off, w), at, g, where, code in place_helpers(sites, caves):
+    helpers = used = halves = relays = important = 0
+    # what the kernel cannot emulate comes before what it can
+    caves.sort(key=lambda c: c[0])
+    sites = [x for x in sites if helper(x[3], 0, 0)]
+    groups = {(last, atomic): [] for last in (False, True) for atomic in (False, True)}
+    for x in sites:
+        last = any(a <= x[0] < b for a, b in crypto['last'])
+        groups[last, x[3] >> 25 & 7 != 7].append(x)
+    placed = itertools.chain.from_iterable(place_helpers(group, caves, 48 if atomic else 112)
+                                           for (_, atomic), group in sorted(groups.items()))
+    for (address, f, off, w), at, parts in placed:
         helpers += 1
-        used += 4 * len(code)
+        relays += len(parts) > 1
+        used += sum(4 * len(code) for _, _, code in parts)
         if w >> 25 & 7 == 7:
             halves += 1
+            important += not any(a <= address < b for a, b in crypto['last'])
         else:
             stay['CAS' if w & 0x3FA07C00 == 0x08A07C00 else 'LDADD, SWP, ... (atomic)'] -= 1
         if write:
-            patch(g, where, code)
-            patch(f, off, [0x14000000 | (at - address >> 2 & 0x3FFFFFF)])
+            for part in parts:
+                patch(*part)
+            patch(f, off, [branch(address, at)])
     if write:
         f, off, _ = crypto[b'__fips_hmacs']
         patch(f, off, struct.unpack('<8I', fingerprint()))
@@ -604,8 +640,11 @@ def main():
     print('%d instructions; %s:' % (total, 'replaced' if write else 'can be replaced'))
     for k, v in sorted(done.items(), key=lambda x: -x[1]):
         print('  %10d  %s' % (v, k))
-    print('  %10d  atomic and %d half precision instructions through helpers (%d KB of the %d KB after the headers)' %
+    print('  %10d  atomic and %d vector instructions through helpers (%d KB of the %d KB after the headers)' %
           (helpers - halves, halves, used >> 10, room >> 10))
+    print('  %10d  of these through relays' % relays)
+    print('no room for instructions the kernel does not emulate: %d in %s; %d elsewhere' %
+          (len(groups[True, False]) - halves + important, ', '.join(LAST[:2]), len(groups[False, False]) - important))
     print('left to the kernel:')
     for k, v in sorted(stay.items(), key=lambda x: -x[1]):
         if v:
