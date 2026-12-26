@@ -161,8 +161,7 @@ Apple's own login screen (`logind`, `loginwindow`, `SecurityAgent`, `WindowServe
 
 **How far this is tested:** the kernel of CI run 51842041337 (0063 to 0067) boots to the desktop, about 10 minutes after
 power-on; mouse, keyboard and "About This Mac" work. That is with the development QEMU in `prototypes/graphics/qemu/`, which
-runs the arm64e instructions directly; with the kernel's emulation (stock QEMU) the login screen never finished loading. A
-real Pi was not tried.
+runs the arm64e instructions directly. On a CPU without them see "Speed" below. A real Pi was not tried.
 
 ```
 tools/apfs/stage.py --graphics system system.json cryptex cryptex.json stage meta.json
@@ -179,6 +178,8 @@ replaced by a small version (decoding the 6016x6016 original did not finish unde
 | 0064 | "Sandbox" and "Quarantine" policies that answer macOS's calls, `security.mac.sandbox.sentinel` | nothing is sandboxed or quarantined |
 | 0065 | `IOSurfaceRoot`, `IOMobileFramebuffer`, `IOHIDSystem` | no GPU; any program can look at any window |
 | 0066 | `IOHIDEventService` and a driver for USB keyboards and mice on the DWC2 controller (QEMU: `-device usb-kbd -device usb-mouse`) | on a real Pi 4 that controller is the USB-C connector; the USB-A ports have no driver. Tested on QEMU only |
+| 0068 | see "Speed" | |
+| 0069 | see "GPU" | |
 | 0067 | SD card data through the chip's DMA engine instead of 128 register reads per sector (boot-arg `sddma=0`: the old way) | not for the real Pi 4's card slot, which is on another controller. Tested on QEMU only |
 
 0063 to 0066 do nothing without `a72_arm64e=1`.
@@ -218,12 +219,47 @@ TextEdit opens and saves documents once the service `com.apple.FileCoordination`
 
 The first login takes about half an hour under emulation: `lsd` builds the account's application database.
 
+## Speed
+
+Emulating each instruction is too slow for the desktop: every return from a function is an exception. Two things replace
+the instructions instead:
+
+1. `tools/apfs/rewrite_arm64e.py CACHE CACHE.01 --write` changes your own copy of the shared cache: 13.7 million
+   instructions one for one, 190,000 atomics and 15,000 vector instructions (FP16, `UDOT`, ...) through small helpers. Use it
+   after `patch_skylight.py`. The helpers gave the same results as the instructions in a CPU emulator.
+2. Patch 0068 does the one-for-one part for all other programs: the kernel rewrites a page of code in memory at the first such
+   instruction (an idea from [Pectin](https://github.com/Cosmo/pectin)). It needs a cache treated with 1, because libcorecrypto
+   checks its own code.
+
+Seconds after power-on, one boot each, on the development QEMU with `A72_REAL=1`, which has the instructions of the real CPU
+only. A real Pi will differ:
+
+| | emulation only | with 1 (no atomics) | with 1 and 2 |
+|---|---|---|---|
+| startup scripts | 229 | 128 | 100 |
+| first shell | 575 | 256 | 170 |
+| wallpaper | not in 12 minutes | not in 30 minutes | 748 |
+| Dock | - | - | 834 |
+
+The last column is a kernel of CI run 51842041337 with 0068 and 0069 linked in, not a CI build of them.
+
+There is no room for the helpers of about 27,000 FP16 instructions in VideoToolbox and BNNS: programs that get there stop
+with SIGILL. A program copied while it runs may have changed instructions in the copy, which then does not match its signature.
+
+## GPU
+
+Patch 0069 is the lowest layer of a driver for the VideoCore VI (V3D 4.2), after Pectin's for the Raspberry Pi 5: power,
+address space, buffers, jobs, and a self test (`V3D: ... self test passed` in the log). **It never ran on a GPU**: QEMU has
+none, and the test passes on a stand-in written for it (`V3D_STANDIN=1`, `prototypes/graphics/qemu/dev-qemu.diff`), which only
+knows how to clear tiles. Nothing uses the driver yet; that takes a Metal driver, and Pectin's is for V3D 7.1 and macOS 27.
+
 ## Not done
 
 1. Real hardware.
 2. USB-A ports of the real Pi 4 (xHCI behind PCI Express), and its card slot with DMA (EMMC2). Logging in by typing the
    password at the login screen was not tried.
-3. Speed: rewrite the instructions with a one-to-one replacement when the root image is built, then sign the files again.
-4. FP16, dot product, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, `FJCVTZS`, and Apple's private registers. Not emulated: SIGILL.
+3. A Metal driver for the GPU.
+4. In programs outside the shared cache: FP16, `SQRDMLAH`, FCMA, FHM, `FRINT32/64`, and Apple's private registers. Not
+   emulated: SIGILL.
 5. Programs that sandbox themselves (`com.apple.security.app-sandbox`) failed when
    started outside a login session; inside one they start.
