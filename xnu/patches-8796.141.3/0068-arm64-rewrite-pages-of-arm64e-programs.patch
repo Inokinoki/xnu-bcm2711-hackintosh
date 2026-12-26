@@ -1,0 +1,200 @@
+Rewrite pages of arm64e programs in memory instead of emulating each instruction
+
+With a72_arm64e=1, the first pointer authentication (or LDAPR) instruction that raises an exception in a page of user
+code makes the kernel replace all of them in that page by the ARMv8.0 instructions that do the same on this CPU: RET, BR,
+BLR, NOP, MOV #0, LDAR. Programs then run at full speed; before, every return from a function was an exception. The idea
+is from Pectin (https://github.com/Cosmo/pectin, MIT license); here the page's PV lock is held meanwhile.
+
+The file does not change. A copy of a program made while it runs has the changed instructions and does not match its
+signature. Boot argument a72_rewrite=0 turns it off.
+
+libcorecrypto checks its own code: the shared cache must have been treated with tools/apfs/rewrite_arm64e.py --write, or
+macOS stops in its self test (cc_fips_test).
+
+
+diff --git a/osfmk/arm64/a72_emulate.c b/osfmk/arm64/a72_emulate.c
+index 60f2eda..44fc537 100644
+--- a/osfmk/arm64/a72_emulate.c
++++ b/osfmk/arm64/a72_emulate.c
+@@ -15,6 +15,9 @@
+  * Not emulated: FP16, dot product, SQRDMLAH, FCMA, FHM, FRINTTS, JSCVT, BF16, I8MM, and
+  * Apple's private registers and instructions.
+  *
++ * Where one ARMv8.0 instruction does the same, the whole page is rewritten in memory at the
++ * first of them (a72_rewrite.c), an idea from Pectin's kernel/translation/el1_shim.c.
++ *
+  * No kernel headers and no floating point here: tests/a72-compat builds this file for Linux.
+  */
+ #include <arm64/a72_emulate.h>
+@@ -621,9 +624,55 @@ emulate_crypto(a72_state_t *st, uint32_t w)
+ 	return done(st);
+ }
+ 
++/* ---- one-for-one replacements ---- */
++
++uint32_t
++a72_native(uint32_t w)
++{
++	static const struct {
++		uint32_t mask, match, native, operands;
++	} rules[] = {
++		{0xfffffbffu, 0xd65f0bffu, 0xd65f03c0u, 0},             /* RETAA, RETAB: RET */
++		{0xffdff81fu, 0xd61f081fu, 0xd61f0000u, 0x2003e0u},     /* BRAAZ, BLRAAZ, ...: BR, BLR */
++		{0xffdff800u, 0xd71f0800u, 0xd61f0000u, 0x2003e0u},     /* BRAA, BLRAA, ...: BR, BLR */
++		{0xffffc000u, 0xdac10000u, 0xd503201fu, 0},             /* PAC*, AUT*: NOP */
++		{0xfffffbe0u, 0xdac143e0u, 0xd503201fu, 0},             /* XPACI, XPACD: NOP */
++		{0xffe0fc00u, 0x9ac03000u, 0xd2800000u, 0x1fu},         /* PACGA: MOV Xd, #0 */
++		{0x3ffffc00u, 0x38bfc000u, 0x08dffc00u, 0xc00003ffu},   /* LDAPR: LDAR */
++	};
++
++	for (unsigned int i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
++		if ((w & rules[i].mask) == rules[i].match) {
++			return rules[i].native | (w & rules[i].operands);
++		}
++	}
++	return w;
++}
++
++/* is this a result of a72_native()? */
++static bool
++is_native(uint32_t w)
++{
++	return w == 0xd65f03c0u || w == 0xd503201fu ||       /* RET, NOP */
++	       (w & 0xffdffc1fu) == 0xd61f0000u ||            /* BR, BLR */
++	       (w & 0xffffffe0u) == 0xd2800000u ||            /* MOV Xd, #0 */
++	       (w & 0x3ffffc00u) == 0x08dffc00u;              /* LDAR */
++}
++
+ a72_result_t
+ a72_emulate(a72_state_t *st, uint32_t insn)
+ {
++	/*
++	 * Most of these instructions sit in loops, and an exception costs far more than what they
++	 * do: change the page so that they do not come here again.
++	 */
++	if (a72_native(insn) != insn && a72_user_rewrite(st->pc)) {
++		return A72_EMULATE_DONE;
++	}
++	/* another CPU rewrote the page between this CPU's fetch and the caller's look at it */
++	if (is_native(insn)) {
++		return A72_EMULATE_DONE;
++	}
+ 	static a72_result_t (*const groups[])(a72_state_t *, uint32_t) = {
+ 		emulate_pac, emulate_atomic, emulate_flags, emulate_system, emulate_crypto,
+ 	};
+diff --git a/osfmk/arm64/a72_emulate.h b/osfmk/arm64/a72_emulate.h
+index 22b36b5..b3aedab 100644
+--- a/osfmk/arm64/a72_emulate.h
++++ b/osfmk/arm64/a72_emulate.h
+@@ -5,6 +5,7 @@
+ #ifndef _ARM64_A72_EMULATE_H_
+ #define _ARM64_A72_EMULATE_H_
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ typedef struct {
+@@ -25,6 +26,12 @@ typedef enum {
+ 
+ extern a72_result_t a72_emulate(a72_state_t *st, uint32_t insn);
+ 
++/*
++ * The ARMv8.0 instruction that does the same as insn on this CPU (where pointers are never
++ * signed), or insn itself if there is none.
++ */
++extern uint32_t a72_native(uint32_t insn);
++
+ /*
+  * User memory, supplied by the environment (copyio.c in the kernel). All return 0 or
+  * an errno. size is 1, 2, 4 or 8 bytes, and also 16 for a72_user_cas.
+@@ -38,4 +45,10 @@ extern int a72_user_store(uint64_t addr, unsigned int size, uint64_t value);
+ extern int a72_user_cas(uint64_t addr, unsigned int size, const uint64_t expected[2],
+     const uint64_t desired[2], uint64_t old[2]);
+ 
++/*
++ * Replace the instructions that have an a72_native() form in the page of code at pc. True:
++ * run the instruction at pc again. False: nothing was changed.
++ */
++extern bool a72_user_rewrite(uint64_t pc);
++
+ #endif /* _ARM64_A72_EMULATE_H_ */
+diff --git a/osfmk/arm64/a72_rewrite.c b/osfmk/arm64/a72_rewrite.c
+new file mode 100644
+index 0000000..359876b
+--- /dev/null
++++ b/osfmk/arm64/a72_rewrite.c
+@@ -0,0 +1,62 @@
++/*
++ * Rewrite a page of user code so that the instructions the Cortex-A72 does not have, and for
++ * which one ARMv8.0 instruction does the same, stop raising exceptions. See a72_emulate.c.
++ *
++ * Only the copy in memory changes. The page is not marked modified, so it is never written
++ * back, and comes back from its file with the original instructions if it is evicted; its
++ * signature was checked when it was read. Reading the file while such a page is in memory
++ * returns the changed instructions, so a copy of a program made while it runs does not match
++ * its signature. a72_rewrite=0 turns this off.
++ *
++ * The idea is from Pectin (https://github.com/Cosmo/pectin, MIT license), which does it in a
++ * patch to Apple's kernel. This implementation holds the page's PV lock: the page cannot be
++ * unmapped, and so not be freed and used for something else, while it is written.
++ */
++#include <kern/kalloc.h>
++#include <kern/startup.h>
++#include <mach/vm_param.h>
++#include <arm/caches_internal.h>
++#include <arm/pmap/pmap_internal.h>
++#include <arm64/a72_emulate.h>
++#include <os/atomic_private.h>
++
++static TUNABLE(bool, a72_rewrite_enabled, "a72_rewrite", true);
++
++extern pmap_paddr_t mmu_uvtop(vm_offset_t va);
++extern pmap_paddr_t mmu_kvtop_wpreflight(vm_offset_t va);
++
++bool
++a72_user_rewrite(uint64_t pc)
++{
++	const pmap_paddr_t pa = mmu_uvtop((vm_offset_t)pc);
++	bool again = false;
++
++	if (!a72_rewrite_enabled || pa == 0 || !pa_valid(pa)) {
++		return false;
++	}
++
++	const unsigned int pai = pa_index(pa);
++	const vm_offset_t page = phystokv(pa) & ~(vm_offset_t)PAGE_MASK;
++
++	pvh_lock(pai);
++	if (mmu_uvtop((vm_offset_t)pc) != pa) {
++		/* unmapped in the meantime: running the instruction faults the page in */
++		again = true;
++	} else if (mmu_kvtop_wpreflight(page) != 0) {
++		_Atomic uint32_t *insn = (_Atomic uint32_t *)page;
++
++		for (unsigned int i = 0; i < PAGE_SIZE / sizeof(*insn); i++) {
++			const uint32_t old = os_atomic_load(&insn[i], relaxed);
++			const uint32_t new = a72_native(old);
++
++			if (new != old) {
++				/* not over what a JIT compiler may be writing right now */
++				(void)os_atomic_cmpxchg(&insn[i], old, new, relaxed);
++			}
++		}
++		InvalidatePoU_IcacheRegion(page, PAGE_SIZE);
++		again = true;
++	}
++	pvh_unlock(pai);
++	return again;
++}
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 022ece1..164f42b 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -51,6 +51,7 @@ osfmk/arm64/gxf_exceptions.s	optional nos_arm_asm
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
+ osfmk/arm64/a72_emulate.c	standard
++osfmk/arm64/a72_rewrite.c	standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm

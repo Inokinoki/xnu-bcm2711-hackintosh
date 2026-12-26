@@ -1,0 +1,1009 @@
+Driver for the Pi 4's GPU (BCM2711, V3D 4.2): the lowest layer
+
+Power, clock, address space, buffers and jobs (render, compute, texture formatting) for the VideoCore VI, with a self
+test that has the GPU fill an image and checks it. a72_arm64e=1 only, and only with a node "brcm,2711-v3d" in the device
+tree. After the Raspberry Pi 5 driver of Pectin (https://github.com/Cosmo/pectin, MIT license), whose interface for
+programs is kept.
+
+Not tested on hardware. Nothing in macOS uses it yet: that takes a Metal driver.
+
+
+diff --git a/iokit/Kernel/arm/BCM2711V3D.cpp b/iokit/Kernel/arm/BCM2711V3D.cpp
+new file mode 100644
+index 0000000..127b3e7
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711V3D.cpp
+@@ -0,0 +1,912 @@
++/*
++ * The GPU of the Raspberry Pi 4 (BCM2711, VideoCore VI: V3D 4.2), a72_arm64e=1 only: power, address space, buffers,
++ * and jobs for its render, compute and texture formatting units.
++ *
++ * NOT TESTED ON HARDWARE, and QEMU has no such GPU. At start the driver has the GPU fill an image and checks every
++ * pixel; without that ("GPU self test" = "passed") no program can open it. This is only the lowest layer: nothing in
++ * macOS uses it before there is a Metal driver on top.
++ *
++ * The design and the programs' interface (BCM2711V3D.h) follow the Raspberry Pi 5 driver of Pectin
++ * (https://github.com/Cosmo/pectin, drivers/gpu, MIT license, Copyright (c) 2026 pectin contributors), so that its
++ * graphics library can be ported. The Pi 5 has a later generation, V3D 7.1: other power control, other registers for
++ * texture formatting and compute jobs. All buffers are uncached here, so they need no synchronization.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include "BCM2711V3D.h"
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <kern/clock.h>
++
++extern "C" {
++extern bool a72_arm64e_enabled; /* sleh.c */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++}
++
++/* registers of the hub */
++enum {
++	HUB_AXICFG = 0x000, HUB_IDENT0 = 0x008, HUB_IDENT1 = 0x00c, HUB_IDENT2 = 0x010, HUB_IDENT3 = 0x014,
++	HUB_INT_STS = 0x050, HUB_INT_CLR = 0x058, HUB_INT_MSK_SET = 0x060,
++	TFU_ICFG = 0x408, TFU_IIA = 0x40c, TFU_ICA = 0x410, TFU_IIS = 0x414, TFU_IUA = 0x418, TFU_IOA = 0x41c,
++	TFU_IOS = 0x420, TFU_COEF0 = 0x424,
++	MMUC_CONTROL = 0x1000, MMU_CTL = 0x1200, MMU_PT_PA_BASE = 0x1204, MMU_VIO_ID = 0x122c, MMU_ILLEGAL_ADDR = 0x1230,
++	MMU_VIO_ADDR = 0x1234, MMU_DEBUG_INFO = 0x1238,
++};
++/* registers of the core */
++enum {
++	CTL_IDENT0 = 0x000, CTL_IDENT1 = 0x004, CTL_IDENT2 = 0x008, CTL_SLCACTL = 0x024, CTL_L2TCACTL = 0x030,
++	CTL_L2TFLSTA = 0x034, CTL_L2TFLEND = 0x038, CTL_INT_STS = 0x050, CTL_INT_CLR = 0x058, CTL_INT_MSK_SET = 0x060,
++	CLE_CT0CA = 0x110, CLE_CT0RA = 0x118, CLE_CT0QTS = 0x15c, CLE_CT0QBA = 0x160, CLE_CT1QBA = 0x164,
++	CLE_CT0QEA = 0x168, CLE_CT1QEA = 0x16c, CLE_CT0QMA = 0x170, CLE_CT0QMS = 0x174,
++	PTB_BPOA = 0x308, PTB_BPOS = 0x30c, CSD_QUEUED_CFG0 = 0x904,
++};
++enum : uint32_t {
++	HUB_INT_TFU       = 1u << 1,
++	HUB_INT_FAULT     = 7u << 3,            /* MMU: cap exceeded, page not mapped, write to a read-only page */
++	INT_RENDER_DONE   = 1u << 0,
++	INT_BIN_DONE      = 1u << 1,
++	INT_OUT_OF_MEMORY = 1u << 2,
++	INT_COMPUTE_DONE  = 1u << 7,
++	MMUC_ENABLE       = 1u << 0,
++	MMUC_FLUSH        = 1u << 1,
++	MMUC_FLUSHING     = 1u << 2,
++	MMU_TLB_CLEAR     = 1u << 2,
++	MMU_TLB_CLEARING  = 1u << 7,
++	/* on; stop at pages that are not mapped, read-only or out of range */
++	MMU_ON            = 1u << 0 | 1u << 16 | 1u << 18 | 1u << 19 | 1u << 10 | 1u << 11 | 1u << 25 | 1u << 26,
++	PTE_VALID         = 1u << 28,
++	PTE_WRITABLE      = 1u << 29,
++	L2T_FLUSH         = 1u << 0,
++	L2T_CLEAN         = 1u << 0 | 2u << 1,
++	L2T_WRITE_COMBINER = 1u << 8,
++	SLICES_ALL        = 0x0f0f0f0fu,
++	QTS_ENABLE        = 1u << 1,
++	TFU_INTERRUPT     = 1u << 0,
++	PM_PASSWORD       = 0x5a000000u,
++	PM_V3DRSTN        = 1u << 6,
++	ASB_STOP          = 1u << 0,
++	ASB_STOPPED       = 1u << 1,
++};
++enum { PM_GRAFX = 0x10c, ASB_V3D_S = 0x08, ASB_V3D_M = 0x0c };
++
++struct V3DBuffer {
++	V3DBuffer *next;                /* by address */
++	IOBufferMemoryDescriptor *memory;
++	const void *owner;              /* NULL: the driver */
++	uint32_t  handle, address, bytes;
++};
++
++class BCM2711V3D : public IOService {
++	OSDeclareDefaultStructors(BCM2711V3D);
++
++	enum : uint32_t {
++		kPage = 4096, kPageTableBytes = 4u << 20, kFirstAddress = 1u << 20, kOverflowBytes = 512u << 10,
++		kOverflowsMax = 64, kBufferBytesMax = 256u << 20, kJobMicroseconds = 500000,
++	};
++	volatile uint8_t *hub = NULL, *core = NULL, *asb = NULL, *pm = NULL;
++	IOBufferMemoryDescriptor *pageTableMemory = NULL, *scratch = NULL;
++	volatile uint32_t *pageTable = NULL;
++	IOLock *lock = NULL;            /* everything below, and the hardware */
++	V3DBuffer *buffers = NULL;
++	uint32_t nextHandle = 1;
++	uint64_t clientBytes = 0, clientBytesMax = 0;
++	bool working = false;
++	uint32_t timeouts = 0, faults = 0;
++	uint64_t tfuJobs = 0, renderJobs = 0, computeJobs = 0;
++
++	static uint32_t
++	rd(volatile uint8_t *base, uint32_t off)
++	{
++		return *(volatile uint32_t *)(uintptr_t)(base + off);
++	}
++	static void
++	wr(volatile uint8_t *base, uint32_t off, uint32_t value)
++	{
++		__asm__ volatile ("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(uintptr_t)(base + off) = value;
++	}
++	static bool waitClear(volatile uint8_t *base, uint32_t off, uint32_t mask, uint32_t microseconds);
++	static uint64_t microseconds(void);
++	bool clockOn(void);
++	bool bridges(bool on);
++	bool reset(void);
++	bool flushTranslations(void);
++	void invalidateCaches(void);
++	bool cleanCaches(void);
++	bool finish(uint32_t coreMask, uint32_t hubMask, int thread, uint32_t *coreDone);
++	V3DBuffer *allocate(uint32_t bytes, const void *owner);
++	void discard(V3DBuffer **link);
++	V3DBuffer **find(uint32_t handle, const void *owner);
++	bool renderLocked(const V3DRenderJob *job);
++	bool selfTest(void);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++
++	void info(V3DInfo *out);
++	IOReturn createBuffer(uint64_t bytes, const void *owner, uint64_t out[3]);
++	IOReturn releaseBuffer(uint32_t handle, const void *owner);
++	void releaseOwner(const void *owner);
++	IOMemoryDescriptor *copyMemory(uint32_t handle, const void *owner);
++	IOReturn render(const V3DRenderJob *job);
++	IOReturn compute(const V3DComputeJob *job);
++	IOReturn format(const V3DFormatJob *job);
++};
++
++class BCM2711V3DUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(BCM2711V3DUserClient);
++	BCM2711V3D *gpu = NULL;
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(BCM2711V3D, IOService);
++OSDefineMetaClassAndStructors(BCM2711V3DUserClient, IOUserClient);
++
++uint64_t
++BCM2711V3D::microseconds(void)
++{
++	uint64_t now, ns;
++
++	clock_get_uptime(&now);
++	absolutetime_to_nanoseconds(now, &ns);
++	return ns / 1000;
++}
++
++bool
++BCM2711V3D::waitClear(volatile uint8_t *base, uint32_t off, uint32_t mask, uint32_t limit)
++{
++	const uint64_t begin = microseconds();
++
++	do {
++		/* time first, so that being preempted here does not look like a timeout */
++		const uint64_t elapsed = microseconds() - begin;
++
++		if (!(rd(base, off) & mask)) {
++			return true;
++		}
++		if (elapsed >= limit) {
++			return false;
++		}
++		IODelay(1);
++	} while (true);
++}
++
++/* ---- power ---- */
++
++/* ask the firmware to run the GPU's clock at the speed it considers the maximum */
++bool
++BCM2711V3D::clockOn(void)
++{
++	enum { kRead = 0x00, kStatus = 0x18, kWrite = 0x20, kChannel = 8, kClockV3D = 5 };
++	volatile uint8_t *mailbox = (volatile uint8_t *)ml_io_map(0xfe00b000, 0x1000);
++	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, 256, 0x3ffff000ULL);
++	bool ok = false;
++
++	if (mailbox == NULL || memory == NULL || memory->prepare() != kIOReturnSuccess) {
++		OSSafeReleaseNULL(memory);
++		return false;
++	}
++	mailbox += 0x880;
++
++	volatile uint32_t *m = (volatile uint32_t *)memory->getBytesNoCopy();
++	const uint32_t bus = (uint32_t)memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) | 0xc0000000u;
++	auto call = [&](uint32_t tag, uint32_t value, uint32_t extra) -> bool {
++		const uint32_t message[] = {9 * 4, 0, tag, 12, 0, kClockV3D, value, extra, 0};
++
++		for (unsigned i = 0; i < 9; i++) {
++			m[i] = message[i];
++		}
++		if (!waitClear(mailbox, kStatus, 1u << 31, 100000)) {
++			return false;
++		}
++		wr(mailbox, kWrite, bus | kChannel);
++		for (unsigned i = 0; i < 100; i++) {
++			if (!waitClear(mailbox, kStatus, 1u << 30, 100000)) {
++				return false;
++			}
++			if (rd(mailbox, kRead) == (bus | kChannel)) {
++				__asm__ volatile ("dsb sy" ::: "memory");
++				return m[1] == 0x80000000u;
++			}
++		}
++		return false;
++	};
++
++	if (call(0x00038001, 1, 0) && call(0x00030004, 0, 0)) {         /* on; maximum rate */
++		const uint32_t rate = m[6];
++
++		if (rate != 0 && call(0x00038002, rate, 0)) {
++			setProperty("GPU clock", rate, 32);
++			ok = true;
++		}
++	}
++	/* after a timeout the firmware may still write here */
++	if (ok) {
++		memory->complete();
++		memory->release();
++	}
++	return ok;
++}
++
++bool
++BCM2711V3D::bridges(bool on)
++{
++	static const uint32_t both[] = {ASB_V3D_M, ASB_V3D_S};
++
++	for (const uint32_t bridge : both) {
++		const uint64_t begin = microseconds();
++		const uint32_t value = rd(asb, bridge);
++
++		wr(asb, bridge, PM_PASSWORD | (on ? value & ~ASB_STOP : value | ASB_STOP));
++		while (((rd(asb, bridge) & ASB_STOPPED) != 0) == on) {
++			if (microseconds() - begin > 1000) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++/* also after a job that did not end: afterwards the GPU is as after power-up, with our address space */
++bool
++BCM2711V3D::reset(void)
++{
++	(void)bridges(false);
++	wr(pm, PM_GRAFX, PM_PASSWORD | (rd(pm, PM_GRAFX) & 0xffffffu & ~PM_V3DRSTN));
++	IODelay(10);
++	wr(pm, PM_GRAFX, PM_PASSWORD | (rd(pm, PM_GRAFX) & 0xffffffu) | PM_V3DRSTN);
++	IODelay(10);
++	if (!bridges(true)) {
++		return false;
++	}
++	/* no interrupts: jobs are polled */
++	wr(hub, HUB_INT_MSK_SET, ~0u);
++	wr(core, CTL_INT_MSK_SET, ~0u);
++	wr(hub, HUB_INT_CLR, ~0u);
++	wr(core, CTL_INT_CLR, ~0u);
++	/* cache operations are for all addresses */
++	wr(core, CTL_L2TFLSTA, 0);
++	wr(core, CTL_L2TFLEND, ~0u);
++
++	wr(hub, MMU_PT_PA_BASE, (uint32_t)(pageTableMemory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) >> 12));
++	wr(hub, MMU_CTL, MMU_ON);
++	wr(hub, MMU_ILLEGAL_ADDR, (uint32_t)(scratch->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) >> 12) | 1u << 31);
++	wr(hub, MMUC_CONTROL, MMUC_ENABLE);
++	return flushTranslations();
++}
++
++bool
++BCM2711V3D::flushTranslations(void)
++{
++	wr(hub, MMUC_CONTROL, MMUC_FLUSH | MMUC_ENABLE);
++	if (!waitClear(hub, MMUC_CONTROL, MMUC_FLUSHING, 50000)) {
++		return false;
++	}
++	wr(hub, MMU_CTL, rd(hub, MMU_CTL) | MMU_TLB_CLEAR);
++	return waitClear(hub, MMU_CTL, MMU_TLB_CLEARING, 50000);
++}
++
++void
++BCM2711V3D::invalidateCaches(void)
++{
++	wr(core, CTL_L2TCACTL, L2T_FLUSH);
++	wr(core, CTL_SLCACTL, SLICES_ALL);
++}
++
++bool
++BCM2711V3D::cleanCaches(void)
++{
++	wr(core, CTL_L2TCACTL, L2T_WRITE_COMBINER);
++	if (!waitClear(core, CTL_L2TCACTL, L2T_WRITE_COMBINER, 50000)) {
++		return false;
++	}
++	wr(core, CTL_L2TCACTL, L2T_CLEAN);
++	return waitClear(core, CTL_L2TCACTL, L2T_FLUSH, 50000);
++}
++
++/* ---- buffers ---- */
++
++/* the caller flushes the translations */
++V3DBuffer *
++BCM2711V3D::allocate(uint32_t bytes, const void *owner)
++{
++	V3DBuffer *buffer, **link = &buffers;
++	uint64_t address = kFirstAddress;
++
++	if (bytes == 0 || bytes > kBufferBytesMax) {
++		return NULL;
++	}
++	/* 16 KB, the pages of programs, and one page that is not mapped after each buffer */
++	bytes = (bytes + 0x3fff) & ~0x3fffu;
++	for (; *link != NULL && (*link)->address - address < bytes + kPage; link = &(*link)->next) {
++		address = ((uint64_t)(*link)->address + (*link)->bytes + kPage + 0x3fff) & ~0x3fffULL;
++	}
++	if (address + bytes + kPage > (uint64_t)kPageTableBytes / 4 * kPage) {
++		return NULL;
++	}
++	buffer = IOMallocType(V3DBuffer);
++	buffer->memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, bytes, 0x4000);
++	if (buffer->memory == NULL || buffer->memory->prepare() != kIOReturnSuccess) {
++		OSSafeReleaseNULL(buffer->memory);
++		IOFreeType(buffer, V3DBuffer);
++		return NULL;
++	}
++	bzero(buffer->memory->getBytesNoCopy(), bytes);
++	for (uint32_t at = 0; at < bytes; at += kPage) {
++		const addr64_t physical = buffer->memory->getPhysicalSegment(at, NULL, kIOMemoryMapperNone);
++
++		pageTable[(address + at) / kPage] = (uint32_t)(physical / kPage) | PTE_VALID | PTE_WRITABLE;
++	}
++	buffer->handle = nextHandle++;
++	buffer->owner = owner;
++	buffer->address = (uint32_t)address;
++	buffer->bytes = bytes;
++	buffer->next = *link;
++	*link = buffer;
++	return buffer;
++}
++
++/* the memory may be used for something else afterwards, so the GPU must have forgotten it */
++void
++BCM2711V3D::discard(V3DBuffer **link)
++{
++	V3DBuffer *buffer = *link;
++
++	*link = buffer->next;
++	for (uint32_t at = 0; at < buffer->bytes; at += kPage) {
++		pageTable[(buffer->address + at) / kPage] = 0;
++	}
++	if (flushTranslations() || reset()) {
++		buffer->memory->complete();
++		buffer->memory->release();
++	} else {
++		working = false;        /* keep the memory: the GPU might still write to it */
++	}
++	IOFreeType(buffer, V3DBuffer);
++}
++
++V3DBuffer **
++BCM2711V3D::find(uint32_t handle, const void *owner)
++{
++	for (V3DBuffer **link = &buffers; *link != NULL; link = &(*link)->next) {
++		if ((*link)->handle == handle && (*link)->owner == owner) {
++			return link;
++		}
++	}
++	return NULL;
++}
++
++/* ---- jobs ---- */
++
++/*
++ * Wait for one of the bits. A list thread (0: binning, 1: rendering) gets more time as long as it moves on. After a
++ * fault or timeout the GPU is reset.
++ */
++bool
++BCM2711V3D::finish(uint32_t coreMask, uint32_t hubMask, int thread, uint32_t *coreDone)
++{
++	uint64_t begin = microseconds();
++	uint32_t current = 0, returned = 0;
++
++	for (unsigned polls = 0;; polls++) {
++		const uint64_t elapsed = microseconds() - begin;
++		const uint32_t c = rd(core, CTL_INT_STS) & coreMask, h = rd(hub, HUB_INT_STS) & (hubMask | HUB_INT_FAULT);
++
++		if (h & HUB_INT_FAULT) {
++			if (faults++ < 10) {
++				IOLog("V3D: address fault (0x%x) by unit 0x%x near 0x%x\n", h, rd(hub, MMU_VIO_ID),
++				    rd(hub, MMU_VIO_ADDR));
++			}
++			break;
++		}
++		if (c != 0 || h != 0) {
++			wr(core, CTL_INT_CLR, c);
++			wr(hub, HUB_INT_CLR, h);
++			if (coreDone != NULL) {
++				*coreDone = c;
++			}
++			return true;
++		}
++		if (elapsed > kJobMicroseconds) {
++			const uint32_t a = thread < 0 ? 0 : rd(core, CLE_CT0CA + 4 * thread);
++			const uint32_t r = thread < 0 ? 0 : rd(core, CLE_CT0RA + 4 * thread);
++
++			if (a == current && r == returned) {
++				if (timeouts++ < 10) {
++					IOLog("V3D: a job did not end (waiting for 0x%x, 0x%x; at 0x%x)\n", coreMask, hubMask, a);
++				}
++				break;
++			}
++			current = a;
++			returned = r;
++			begin = microseconds();
++		}
++		if (polls < 200) {
++			IODelay(1);
++		} else {
++			IOSleep(1);
++		}
++	}
++	if (!reset()) {
++		IOLog("V3D: reset failed, the GPU is not used any more\n");
++		working = false;
++	}
++	return false;
++}
++
++bool
++BCM2711V3D::renderLocked(const V3DRenderJob *job)
++{
++	V3DBuffer *overflow[kOverflowsMax];
++	unsigned overflows = 0;
++	bool ok = true;
++
++	invalidateCaches();
++	wr(core, CTL_INT_CLR, ~0u);
++	wr(hub, HUB_INT_CLR, ~0u);
++	if (job->bcl_start != job->bcl_end) {
++		wr(core, PTB_BPOS, 0);
++		if (job->qma != 0) {
++			wr(core, CLE_CT0QMA, job->qma);
++			wr(core, CLE_CT0QMS, job->qms);
++		}
++		if (job->qts != 0) {
++			wr(core, CLE_CT0QTS, QTS_ENABLE | job->qts);
++		}
++		wr(core, CLE_CT0QBA, job->bcl_start);
++		wr(core, CLE_CT0QEA, job->bcl_end);
++		for (uint32_t done = 0; ok && !(done & INT_BIN_DONE);) {
++			ok = finish(INT_BIN_DONE | INT_OUT_OF_MEMORY, 0, 0, &done);
++			if (ok && !(done & INT_BIN_DONE)) {
++				/* more memory for the tile lists; it is needed until the job has been rendered */
++				V3DBuffer *more = overflows < kOverflowsMax ? allocate(kOverflowBytes, NULL) : NULL;
++
++				if (more == NULL || !flushTranslations()) {
++					if (more != NULL) {
++						overflow[overflows++] = more;
++					}
++					ok = false;
++					working = reset();
++					break;
++				}
++				overflow[overflows++] = more;
++				wr(core, PTB_BPOA, more->address);
++				wr(core, PTB_BPOS, more->bytes);
++			}
++		}
++		invalidateCaches();
++	}
++	if (ok && job->rcl_start != job->rcl_end) {
++		wr(core, CLE_CT1QBA, job->rcl_start);
++		wr(core, CLE_CT1QEA, job->rcl_end);
++		ok = finish(INT_RENDER_DONE, 0, 1, NULL);
++	}
++	/* shaders may have written to buffers */
++	ok = ok && cleanCaches();
++	while (overflows > 0) {
++		discard(find(overflow[--overflows]->handle, NULL));
++	}
++	renderJobs++;
++	return ok;
++}
++
++IOReturn
++BCM2711V3D::render(const V3DRenderJob *job)
++{
++	IOReturn result = kIOReturnOffline;
++
++	IOLockLock(lock);
++	if (working) {
++		result = renderLocked(job) ? kIOReturnSuccess : kIOReturnIOError;
++	}
++	IOLockUnlock(lock);
++	return result;
++}
++
++IOReturn
++BCM2711V3D::compute(const V3DComputeJob *job)
++{
++	IOReturn result = kIOReturnOffline;
++
++	IOLockLock(lock);
++	if (working) {
++		invalidateCaches();
++		wr(core, CTL_INT_CLR, ~0u);
++		wr(hub, HUB_INT_CLR, ~0u);
++		for (int i = 6; i >= 0; i--) {          /* the first register starts the job */
++			wr(core, CSD_QUEUED_CFG0 + 4 * i, job->cfg[i]);
++		}
++		result = finish(INT_COMPUTE_DONE, 0, -1, NULL) && cleanCaches() ? kIOReturnSuccess : kIOReturnIOError;
++		computeJobs++;
++	}
++	IOLockUnlock(lock);
++	return result;
++}
++
++IOReturn
++BCM2711V3D::format(const V3DFormatJob *job)
++{
++	IOReturn result = kIOReturnOffline;
++
++	IOLockLock(lock);
++	if (working) {
++		wr(hub, HUB_INT_CLR, ~0u);
++		wr(hub, TFU_IIA, job->iia);
++		wr(hub, TFU_IIS, job->iis);
++		wr(hub, TFU_ICA, job->ica);
++		wr(hub, TFU_IUA, job->iua);
++		wr(hub, TFU_IOA, job->ioa);
++		wr(hub, TFU_IOS, job->ios);
++		for (unsigned i = 0; i < 4; i++) {
++			wr(hub, TFU_COEF0 + 4 * i, job->coef[i]);
++		}
++		wr(hub, TFU_ICFG, job->icfg | TFU_INTERRUPT);   /* starts the job */
++		result = finish(0, HUB_INT_TFU, -1, NULL) ? kIOReturnSuccess : kIOReturnIOError;
++		tfuJobs++;
++	}
++	IOLockUnlock(lock);
++	return result;
++}
++
++/* ---- self test ---- */
++
++struct V3DList {
++	uint8_t *base, *at;
++	void
++	put(uint8_t code, uint64_t value, unsigned bytes)
++	{
++		*at++ = code;
++		for (; bytes > 0; bytes--, value >>= 8) {
++			*at++ = (uint8_t)value;
++		}
++	}
++};
++
++/* fill an image of 4 x 2 tiles of 64 x 64 pixels with a color */
++bool
++BCM2711V3D::selfTest(void)
++{
++	enum : uint32_t {
++		kAcross = 4, kDown = 2, kWidth = 64 * kAcross, kHeight = 64 * kDown, kColor = 0xff3366ccu,
++		kTileList = 0x100, kTileMemory = 0x1000, kNoBuffer = 8, kFormatRGBA8 = 27, kFormatRaster = 0,
++	};
++	V3DBuffer *lists = allocate(0x4000, NULL), *image = allocate(kWidth * kHeight * 4, NULL);
++	bool ok = false;
++
++	if (lists != NULL && image != NULL && flushTranslations()) {
++		uint8_t *memory = (uint8_t *)lists->memory->getBytesNoCopy();
++		volatile uint32_t *pixels = (volatile uint32_t *)image->memory->getBytesNoCopy();
++		V3DList main = {memory, memory}, tile = {memory + kTileList, memory + kTileList};
++		V3DRenderJob job = {};
++		uint32_t wrong = 0;
++
++		/* what to do for each tile */
++		tile.put(125, 0, 0);                                    /* coordinates from the hardware */
++		tile.put(26, 0, 0);                                     /* nothing to load */
++		tile.put(29, (uint64_t)kFormatRaster << 4 | (uint64_t)kFormatRGBA8 << 12 | (uint64_t)(kWidth * 4) << 28 |
++		    (uint64_t)kHeight << 48, 8);                        /* store color buffer 0 ... */
++		for (unsigned i = 0; i < 4; i++) {
++			*tile.at++ = (uint8_t)(image->address >> (8 * i));  /* ... at this address */
++		}
++		tile.put(25, 3, 1);                                     /* clear for the next tile */
++		tile.put(27, 0, 0);                                     /* end of the tile */
++		tile.put(18, 0, 0);                                     /* return */
++
++		/* one color buffer of 8 bits per component, no early depth test */
++		main.put(121, 0ULL | (uint64_t)kWidth << 8 | (uint64_t)kHeight << 24 | 1ULL << 46, 8);
++		main.put(121, 1ULL | 2ULL << 6, 8);
++		main.put(121, 3ULL | (uint64_t)kColor << 8, 8);
++		main.put(121, 2ULL | (uint64_t)0x3f800000u << 16, 8);   /* depth 1.0; ends the configuration */
++		main.put(126, 1u << 2, 1);
++		main.put(123, lists->address + kTileMemory, 4);
++		main.put(122, 0ULL | (uint64_t)kAcross << 16 | (uint64_t)kDown << 24 | (uint64_t)kAcross << 32 |
++		    (uint64_t)kDown << 44, 8);                          /* groups of one tile */
++		for (unsigned i = 0; i < 2; i++) {                      /* the hardware wants two tiles without output first */
++			main.put(124, 0, 3);
++			main.put(26, 0, 0);
++			main.put(29, kNoBuffer, 12);
++			if (i == 0) {
++				main.put(25, 3, 1);
++			}
++			main.put(27, 0, 0);
++		}
++		main.put(19, 0, 0);
++		main.put(20, (uint64_t)(lists->address + (uint32_t)(tile.at - memory)) << 32 | (lists->address + kTileList), 8);
++		for (unsigned y = 0; y < kDown; y++) {
++			for (unsigned x = 0; x < kAcross; x++) {
++				main.put(23, x | y << 8, 2);
++			}
++		}
++		main.put(13, 0, 0);
++		if (main.at <= memory + kTileList) {
++			job.rcl_start = lists->address;
++			job.rcl_end = lists->address + (uint32_t)(main.at - memory);
++			ok = renderLocked(&job);
++		}
++		for (uint32_t i = 0; ok && i < kWidth * kHeight; i++) {
++			wrong += pixels[i] != kColor;
++		}
++		if (ok && wrong != 0) {
++			IOLog("V3D: %u of %u pixels are wrong, the first is 0x%08x\n", wrong, kWidth * kHeight, pixels[0]);
++			ok = false;
++		}
++	}
++	V3DBuffer *const used[] = {lists, image};
++
++	for (V3DBuffer *buffer : used) {
++		if (buffer != NULL) {
++			discard(find(buffer->handle, NULL));
++		}
++	}
++	return ok && working;
++}
++
++bool
++BCM2711V3D::start(IOService *provider)
++{
++	OSData *base = OSDynamicCast(OSData, provider->getProperty("gpu-base"));
++	uint32_t id1, version, processors;
++
++	if (!a72_arm64e_enabled || base == NULL || base->getLength() < sizeof(uint64_t) || !IOService::start(provider)) {
++		return false;
++	}
++
++	const vm_offset_t physical = (vm_offset_t)*(const uint64_t *)base->getBytesNoCopy();
++
++	hub = (volatile uint8_t *)ml_io_map(physical, 0x4000);
++	core = (volatile uint8_t *)ml_io_map(physical + 0x4000, 0x4000);
++	asb = (volatile uint8_t *)ml_io_map(physical + 0x11000, 0x1000);
++	pm = (volatile uint8_t *)ml_io_map(0xfe100000, 0x1000);
++	lock = IOLockAlloc();
++	pageTableMemory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, kPageTableBytes, 0xffffff000ULL);
++	scratch = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, kPage, 0xffffff000ULL);
++	if (hub == NULL || core == NULL || asb == NULL || pm == NULL || lock == NULL || pageTableMemory == NULL ||
++	    scratch == NULL || pageTableMemory->prepare() != kIOReturnSuccess || scratch->prepare() != kIOReturnSuccess) {
++		return false;
++	}
++	pageTable = (volatile uint32_t *)pageTableMemory->getBytesNoCopy();
++	bzero((void *)(uintptr_t)pageTable, kPageTableBytes);
++	bzero(scratch->getBytesNoCopy(), kPage);
++
++	if (!clockOn() || !reset()) {
++		IOLog("V3D: the GPU cannot be switched on\n");
++		return false;
++	}
++	/* "V3D" and the generation */
++	id1 = rd(core, CTL_IDENT1);
++	version = (rd(core, CTL_IDENT0) >> 24) * 10 + (id1 & 15);
++	if ((rd(core, CTL_IDENT0) & 0xffffffu) != 0x443356u || version != 42) {
++		IOLog("V3D: no V3D 4.2 (0x%x, 0x%x)\n", rd(core, CTL_IDENT0), id1);
++		return false;
++	}
++	processors = (id1 >> 4 & 15) * (id1 >> 8 & 15);
++	setProperty("GPU generation", version, 32);
++	setProperty("GPU processors", processors, 32);
++
++	IOLockLock(lock);
++	working = true;
++	working = selfTest();
++	IOLockUnlock(lock);
++	setProperty("GPU self test", working ? "passed" : "failed");
++	IOLog("V3D: generation %u.%u, %u processors, self test %s\n", version / 10, version % 10, processors,
++	    working ? "passed" : "FAILED");
++	/* a quarter of the memory for all programs together */
++	clientBytesMax = max_mem / 4;
++	registerService();
++	return true;
++}
++
++/* ---- programs ---- */
++
++void
++BCM2711V3D::info(V3DInfo *out)
++{
++	const uint32_t id1 = rd(core, CTL_IDENT1), mmu = rd(hub, MMU_DEBUG_INFO);
++
++	bzero(out, sizeof(*out));
++	out->hub_ident0 = rd(hub, HUB_IDENT0);
++	out->hub_ident1 = rd(hub, HUB_IDENT1);
++	out->hub_ident2 = rd(hub, HUB_IDENT2);
++	out->hub_ident3 = rd(hub, HUB_IDENT3);
++	out->core_ident0 = rd(core, CTL_IDENT0);
++	out->core_ident1 = id1;
++	out->core_ident2 = rd(core, CTL_IDENT2);
++	out->ver = 42;
++	out->iprev = rd(hub, HUB_IDENT3) >> 8 & 0xff;
++	out->total_qpus = (id1 >> 4 & 15) * (id1 >> 8 & 15);
++	out->va_width = 30 + (mmu >> 4 & 15);
++	out->pa_width = 30 + (mmu >> 8 & 15);
++	out->self_test_pass = working;
++	out->tfu_jobs = tfuJobs;
++	out->cl_jobs = renderJobs;
++	out->csd_jobs = computeJobs;
++}
++
++IOReturn
++BCM2711V3D::createBuffer(uint64_t bytes, const void *owner, uint64_t out[3])
++{
++	IOReturn result = kIOReturnNoMemory;
++
++	IOLockLock(lock);
++	if (!working) {
++		result = kIOReturnOffline;
++	} else if (bytes <= kBufferBytesMax && clientBytes + bytes <= clientBytesMax) {
++		V3DBuffer *buffer = allocate((uint32_t)bytes, owner);
++
++		if (buffer != NULL) {
++			clientBytes += buffer->bytes;
++			out[0] = buffer->handle;
++			out[1] = buffer->address;
++			out[2] = buffer->bytes;
++			result = flushTranslations() ? kIOReturnSuccess : kIOReturnIOError;
++		}
++	}
++	IOLockUnlock(lock);
++	return result;
++}
++
++IOReturn
++BCM2711V3D::releaseBuffer(uint32_t handle, const void *owner)
++{
++	V3DBuffer **link;
++
++	IOLockLock(lock);
++	link = find(handle, owner);
++	if (link != NULL) {
++		clientBytes -= (*link)->bytes;
++		discard(link);
++	}
++	IOLockUnlock(lock);
++	return link != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++void
++BCM2711V3D::releaseOwner(const void *owner)
++{
++	IOLockLock(lock);
++	for (V3DBuffer **link = &buffers; *link != NULL;) {
++		if ((*link)->owner == owner) {
++			clientBytes -= (*link)->bytes;
++			discard(link);
++		} else {
++			link = &(*link)->next;
++		}
++	}
++	IOLockUnlock(lock);
++}
++
++IOMemoryDescriptor *
++BCM2711V3D::copyMemory(uint32_t handle, const void *owner)
++{
++	IOMemoryDescriptor *memory = NULL;
++	V3DBuffer **link;
++
++	IOLockLock(lock);
++	link = find(handle, owner);
++	if (link != NULL) {
++		memory = (*link)->memory;
++		memory->retain();
++	}
++	IOLockUnlock(lock);
++	return memory;
++}
++
++/*
++ * All programs share one address space of the GPU, and jobs are not checked: a program that can open the GPU can read
++ * and change what other programs have there (but no other memory). So only root may.
++ */
++IOReturn
++BCM2711V3D::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	BCM2711V3DUserClient *client;
++
++	if (!working) {
++		return kIOReturnOffline;
++	}
++	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		return kIOReturnNotPrivileged;
++	}
++	client = OSTypeAlloc(BCM2711V3DUserClient);
++	if (client == NULL || !client->initWithTask(owningTask, securityID, type)) {
++		OSSafeReleaseNULL(client);
++		return kIOReturnNoMemory;
++	}
++	if (!client->attach(this)) {
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnUnsupported;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++bool
++BCM2711V3DUserClient::start(IOService *provider)
++{
++	gpu = OSDynamicCast(BCM2711V3D, provider);
++	return gpu != NULL && IOUserClient::start(provider);
++}
++
++IOReturn
++BCM2711V3DUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++BCM2711V3DUserClient::stop(IOService *provider)
++{
++	gpu->releaseOwner(this);
++	IOUserClient::stop(provider);
++}
++
++/* IOConnectMapMemory: the type is the handle of a buffer */
++IOReturn
++BCM2711V3DUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	*options = kIOMapWriteCombineCache;
++	*memory = gpu->copyMemory(type, this);
++	return *memory != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++BCM2711V3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
++    OSObject *, void *)
++{
++	const uint64_t *in = args->scalarInput;
++	const void *job = args->structureInput;
++
++	if (isInactive()) {
++		return kIOReturnOffline;
++	}
++	switch (selector) {
++	case kV3DInfo:
++		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(V3DInfo)) {
++			return kIOReturnBadArgument;
++		}
++		gpu->info((V3DInfo *)args->structureOutput);
++		args->structureOutputSize = sizeof(V3DInfo);
++		return kIOReturnSuccess;
++	case kV3DCreateBuffer:
++		if (args->scalarInputCount < 1 || args->scalarOutputCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		return gpu->createBuffer(in[0], this, args->scalarOutput);
++	case kV3DReleaseBuffer:
++		return args->scalarInputCount < 1 ? kIOReturnBadArgument : gpu->releaseBuffer((uint32_t)in[0], this);
++	case kV3DSyncBuffer:            /* uncached */
++		return args->scalarInputCount < 1 ? kIOReturnBadArgument : kIOReturnSuccess;
++	case kV3DFormat:
++		return job == NULL || args->structureInputSize != sizeof(V3DFormatJob) ? kIOReturnBadArgument :
++		       gpu->format((const V3DFormatJob *)job);
++	case kV3DRender:
++		return job == NULL || args->structureInputSize != sizeof(V3DRenderJob) ? kIOReturnBadArgument :
++		       gpu->render((const V3DRenderJob *)job);
++	case kV3DCompute:
++		return job == NULL || args->structureInputSize != sizeof(V3DComputeJob) ? kIOReturnBadArgument :
++		       gpu->compute((const V3DComputeJob *)job);
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/iokit/Kernel/arm/BCM2711V3D.h b/iokit/Kernel/arm/BCM2711V3D.h
+new file mode 100644
+index 0000000..c6dd503
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2711V3D.h
+@@ -0,0 +1,49 @@
++/*
++ * What programs exchange with BCM2711V3D. The numbers and records are those of Pectin's Raspberry Pi 5 driver
++ * (https://github.com/Cosmo/pectin, drivers/gpu/jobs.h, MIT license, Copyright (c) 2026 pectin contributors); the values
++ * in the jobs are for V3D 4.2 here.
++ */
++#ifndef BCM2711V3D_H
++#define BCM2711V3D_H
++
++#include <stdint.h>
++
++enum {
++	kV3DInfo          = 0,  /* out: V3DInfo */
++	kV3DCreateBuffer  = 2,  /* in: bytes; out: handle, address for the GPU, bytes; map it with IOConnectMapMemory */
++	kV3DReleaseBuffer = 3,  /* in: handle */
++	kV3DFormat        = 4,  /* in: V3DFormatJob */
++	kV3DRender        = 5,  /* in: V3DRenderJob */
++	kV3DCompute       = 6,  /* in: V3DComputeJob */
++	kV3DSyncBuffer    = 7,  /* in: handle */
++};
++
++typedef struct {
++	uint32_t hub_ident0, hub_ident1, hub_ident2, hub_ident3;
++	uint32_t core_ident0, core_ident1, core_ident2;
++	uint32_t ver, iprev, total_qpus, va_width, pa_width, board_rev;
++	uint32_t arm_cur_hz, arm_meas_hz, arm_max_hz;
++	uint32_t v3d_cur_hz, v3d_meas_hz, v3d_max_hz;
++	uint32_t temp_millic, throttled;
++	uint32_t self_test_pass, self_test_mbps, csd_self_test_pass, csd_gflops_x10;
++	uint32_t fb_blit_avg_us;
++	uint64_t fb_blits, tfu_jobs, cl_jobs, csd_jobs;
++} V3DInfo;
++
++/* jobs run one after another; a call returns when its job has ended */
++typedef struct {
++	uint32_t icfg, iia, iis, ica, iua, ioa, ios, ioc /* V3D 7 only */;
++	uint32_t coef[4];
++} V3DFormatJob;
++
++typedef struct {
++	uint32_t bcl_start, bcl_end;    /* list for binning, equal: none */
++	uint32_t rcl_start, rcl_end;    /* list for rendering */
++	uint32_t qma, qms, qts;         /* tile memory: address and size; tile state */
++} V3DRenderJob;
++
++typedef struct {
++	uint32_t cfg[7], cfg7 /* V3D 7 only */;
++} V3DComputeJob;
++
++#endif /* BCM2711V3D_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 14c8fe0..5d0cc02 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -78,6 +78,12 @@ const char * gIOKernelConfigTables =
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"
++    "     'IOClass'         = BCM2711V3D;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'brcm,2711-v3d';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOResourceMatch' = IOKit;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 48ed115..fba1204 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -21,3 +21,4 @@ iokit/Kernel/arm/BCM2711Display.cpp                               optional iokit
+ iokit/Kernel/arm/BCM2711HIDSystem.cpp                             optional iokitcpp
+ iokit/Kernel/arm/BCM2711HIDEvents.cpp                             optional iokitcpp
+ iokit/Kernel/arm/BCM2711USB.cpp                                   optional iokitcpp
++iokit/Kernel/arm/BCM2711V3D.cpp                                   optional iokitcpp

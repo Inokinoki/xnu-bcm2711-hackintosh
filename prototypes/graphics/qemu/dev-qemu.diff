@@ -1,3 +1,26 @@
+diff --git a/hw/arm/bcm2838_peripherals.c b/hw/arm/bcm2838_peripherals.c
+index 812b5b8..a3c734d 100644
+--- a/hw/arm/bcm2838_peripherals.c
++++ b/hw/arm/bcm2838_peripherals.c
+@@ -11,6 +11,7 @@
+ #include "qemu/module.h"
+ #include "hw/arm/raspi_platform.h"
+ #include "hw/arm/bcm2838_peripherals.h"
++#include "hw/misc/bcm2711_v3d_standin.h"
+ 
+ #define CLOCK_ISP_OFFSET        0xc11000
+ #define CLOCK_ISP_SIZE          0x100
+@@ -194,6 +195,10 @@ static void bcm2838_peripherals_realize(DeviceState *dev, Error **errp)
+ 
+     /* BCM2838 RPiVid ASB must be mapped to prevent kernel crash */
+     create_unimp(s_base, &s->asb, "bcm2838-asb", BRDG_OFFSET, 0x24);
++
++    if (getenv("V3D_STANDIN")) {
++        bcm2711_v3d_standin_map(OBJECT(s), &s_base->peri_mr, 0xc00000);
++    }
+ }
+ 
+ static void bcm2838_peripherals_class_init(ObjectClass *oc, const void *data)
 diff --git a/hw/display/bcm2835_fb.c b/hw/display/bcm2835_fb.c
 index 820e67a..b9798d5 100644
 --- a/hw/display/bcm2835_fb.c
@@ -17,6 +40,429 @@ index 820e67a..b9798d5 100644
      src_width = bcm2835_fb_get_pitch(&s->config);
      if (fb_use_offsets(&s->config)) {
          xoff = s->config.xoffset;
+diff --git a/hw/misc/bcm2711_v3d_standin.c b/hw/misc/bcm2711_v3d_standin.c
+new file mode 100644
+index 0000000..64391fd
+--- /dev/null
++++ b/hw/misc/bcm2711_v3d_standin.c
+@@ -0,0 +1,148 @@
++/*
++ * A stand-in for the BCM2711's V3D 4.2, to exercise a driver: identification, the MMU, and render lists that only
++ * clear and store tiles. NOT a model of the GPU: nothing is known here about its timing, its errata or its shaders.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/sysbus.h"
++#include "system/address-spaces.h"
++#include "hw/misc/bcm2711_v3d_standin.h"
++
++static uint64_t bits(const uint8_t *p, unsigned start, unsigned size)
++{
++    uint64_t v = 0;
++    for (unsigned i = 0; i < size; i++) {
++        v |= (uint64_t)(p[(start + i) / 8] >> ((start + i) % 8) & 1) << i;
++    }
++    return v;
++}
++#include "v3d42_packets.h"
++
++static uint32_t hub[0x1000], core[0x1000];
++#define SAY(...) do { fprintf(stderr, "v3d stand-in: " __VA_ARGS__); fputc('\n', stderr); } while (0)
++
++static bool translate(uint32_t va, hwaddr *pa, bool write)
++{
++    uint32_t pte = 0;
++    address_space_read(&address_space_memory, ((hwaddr)hub[0x1204 / 4] << 12) + (va >> 12) * 4, MEMTXATTRS_UNSPECIFIED, &pte, 4);
++    if (!(hub[0x1200 / 4] & 1) || !(pte & 1u << 28) || (write && !(pte & 1u << 29))) {
++        SAY("fault at 0x%x (entry 0x%x)", va, pte);
++        hub[0x1234 / 4] = va; hub[0x50 / 4] |= pte & 1u << 28 ? 1 << 5 : 1 << 4;
++        return false;
++    }
++    *pa = (hwaddr)(pte & 0xffffff) << 12 | (va & 4095);
++    return true;
++}
++static bool gpu_read(uint32_t va, void *p, unsigned n)
++{
++    for (unsigned i = 0; i < n; i++) {
++        hwaddr pa;
++        if (!translate(va + i, &pa, false)) return false;
++        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, (uint8_t *)p + i, 1);
++    }
++    return true;
++}
++
++typedef struct { uint32_t w, h, clear, tw, th, sw, sh, list, list_end, tiles; bool ended, cleared; int col, row; } Frame;
++
++static bool run(Frame *f, uint32_t at, uint32_t end, int depth)
++{
++    while (at != end) {
++        uint8_t code, p[32] = {0};
++        if (at > end) { SAY("list ran over its end"); return false; }
++        if (!gpu_read(at, &code, 1)) return false;
++        int n = packet_bytes[code];
++        if (n < 0) { SAY("no packet %d at 0x%x", code, at); return false; }
++        if (!gpu_read(at + 1, p, n)) return false;
++        at += 1 + n;
++        switch (code) {
++        case 13: f->ended = true; return at == end;
++        case 18: return depth == 1;
++        case 20: f->list = bits(p, 0, 32); f->list_end = bits(p, 32, 32); break;
++        case 19: case 26: case 27: case 123: case 126: break;
++        case 25: f->cleared = CLEAR_TILE_BUFFERS__CLEAR_ALL_RENDER_TARGETS(p); break;
++        case 121:
++            switch (p[0] & 15) {
++            case 0: f->w = TILE_RENDERING_MODE_CFG_COMMON___IMAGE_WIDTH_PIXELS_(p); f->h = TILE_RENDERING_MODE_CFG_COMMON___IMAGE_HEIGHT_PIXELS_(p); break;
++            case 3: f->clear = TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1___CLEAR_COLOR_LOW_32_BITS(p); break;
++            }
++            break;
++        case 122:
++            f->tw = MULTICORE_RENDERING_SUPERTILE_CFG__TOTAL_FRAME_WIDTH_IN_TILES(p); f->th = MULTICORE_RENDERING_SUPERTILE_CFG__TOTAL_FRAME_HEIGHT_IN_TILES(p);
++            f->sw = MULTICORE_RENDERING_SUPERTILE_CFG__SUPERTILE_WIDTH_IN_TILES(p) + 1; f->sh = MULTICORE_RENDERING_SUPERTILE_CFG__SUPERTILE_HEIGHT_IN_TILES(p) + 1; break;
++        case 124: f->col = TILE_COORDINATES__TILE_COLUMN_NUMBER(p); f->row = TILE_COORDINATES__TILE_ROW_NUMBER(p); break;
++        case 125: break;
++        case 23: {
++            int sx = SUPERTILE_COORDINATES__COLUMN_NUMBER_IN_SUPERTILES(p), sy = SUPERTILE_COORDINATES__ROW_NUMBER_IN_SUPERTILES(p);
++            if (depth) return false;
++            for (int y = sy * f->sh; y < (sy + 1) * f->sh && y < f->th; y++)
++                for (int x = sx * f->sw; x < (sx + 1) * f->sw && x < f->tw; x++) {
++                    f->col = x; f->row = y;
++                    if (!run(f, f->list, f->list_end, 1)) return false;
++                }
++            break;
++        }
++        case 29: {
++            unsigned what = STORE_TILE_BUFFER_GENERAL__BUFFER_TO_STORE(p);
++            if (what == 8) break;
++            uint32_t base = STORE_TILE_BUFFER_GENERAL__ADDRESS(p), stride = STORE_TILE_BUFFER_GENERAL__HEIGHT_IN_UB_OR_STRIDE(p);
++            if (what || STORE_TILE_BUFFER_GENERAL__MEMORY_FORMAT(p) || STORE_TILE_BUFFER_GENERAL__OUTPUT_IMAGE_FORMAT(p) != 27) { SAY("store not supported"); return false; }
++            if (!f->cleared) { SAY("tile %d,%d was not cleared", f->col, f->row); }
++            for (int y = f->row * 64; y < (f->row + 1) * 64 && y < f->h; y++)
++                for (int x = f->col * 64; x < (f->col + 1) * 64 && x < f->w; x++) {
++                    hwaddr pa;
++                    if (!translate(base + y * stride + x * 4, &pa, true)) return false;
++                    address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, &f->clear, 4);
++                }
++            f->tiles++;
++            break;
++        }
++        default: SAY("packet %d not supported", code); return false;
++        }
++    }
++    return true;
++}
++
++static uint64_t rd(void *o, hwaddr a, unsigned n)
++{
++    return a < 0x4000 ? hub[a / 4] : core[(a - 0x4000) / 4];
++}
++static void wr(void *o, hwaddr a, uint64_t v, unsigned n)
++{
++    if (a < 0x4000) {
++        switch (a) {
++        case 0x08: case 0x0c: case 0x10: case 0x14: case 0x1238: return;
++        case 0x58: hub[0x50 / 4] &= ~v; return;
++        case 0x1000: hub[a / 4] = v & 1; return;
++        case 0x1200: hub[a / 4] = v & ~(1u << 2 | 1u << 7); return;
++        case 0x408: hub[0x50 / 4] |= 2; return;
++        default: hub[a / 4] = v; return;
++        }
++    }
++    a -= 0x4000;
++    switch (a) {
++    case 0: case 4: case 8: return;
++    case 0x58: core[0x50 / 4] &= ~v; return;
++    case 0x30: core[a / 4] = 0; return;
++    case 0x168: core[0x50 / 4] |= 2; return;
++    case 0x904: core[0x50 / 4] |= 0x80; return;
++    case 0x16c: {
++        Frame f = {0};
++        bool ok = run(&f, core[0x164 / 4], v, 0);
++        SAY("list 0x%x-0x%x: %s, %ux%u, %u tiles, color 0x%08x", core[0x164 / 4], (uint32_t)v, ok && f.ended ? "done" : "STOPPED", f.w, f.h, f.tiles, f.clear);
++        if (ok && f.ended) core[0x50 / 4] |= 1;
++        return;
++    }
++    default: core[a / 4] = v;
++    }
++}
++static const MemoryRegionOps ops = {.read = rd, .write = wr, .endianness = DEVICE_LITTLE_ENDIAN, .valid = {.min_access_size = 4, .max_access_size = 4}};
++
++void bcm2711_v3d_standin_map(Object *owner, MemoryRegion *into, hwaddr at)
++{
++    MemoryRegion *mr = g_new0(MemoryRegion, 1);
++    hub[0x08 / 4] = 0x42554856; hub[0x0c / 4] = 4 | 2 << 4 | 1 << 8 | 1 << 17; hub[0x10 / 4] = 1 << 8; hub[0x1238 / 4] = 2 << 4 | 6 << 8;
++    core[0] = 4u << 24 | 0x443356; core[1] = 2 | 2 << 4 | 4 << 8;
++    memory_region_init_io(mr, owner, &ops, NULL, "v3d-standin", 0x8000);
++    memory_region_add_subregion_overlap(into, at, mr, 10);
++}
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index b1d8d8e..ace7977 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -161,3 +161,4 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2711_v3d_standin.c'))
+diff --git a/hw/misc/v3d42_packets.h b/hw/misc/v3d42_packets.h
+new file mode 100644
+index 0000000..b336dd7
+--- /dev/null
++++ b/hw/misc/v3d42_packets.h
+@@ -0,0 +1,247 @@
++/* generated from Mesa v3d_packet.xml for V3D 4.2 */
++static const signed char packet_bytes[256] = {[0 ... 255] = -1,
++[0] = 0, [1] = 0, [4] = 0, [5] = 0, [6] = 0, [7] = 0, [8] = 0, [9] = 0, [10] = 0, [11] = 0, [12] = 0, [13] = 0, [14] = 1, [15] = 4, [16] = 4, [17] = 4, [18] = 0, [19] = 0, [20] = 8, [21] = 1, [22] = 7, [23] = 2, [25] = 1, [26] = 0, [27] = 0, [29] = 12, [30] = 12, [31] = 0, [32] = 9, [33] = 10, [34] = 13, [36] = 9, [37] = 10, [38] = 13, [39] = 13, [43] = 8, [44] = 8, [54] = 4, [55] = 4, [56] = 1, [57] = 4, [64] = 4, [65] = 4, [66] = 4, [67] = 4, [71] = 1, [72] = 4, [73] = 8, [74] = 1, [75] = 0, [76] = 2, [77] = 9, [80] = 5, [83] = 1, [84] = 4, [86] = 8, [87] = 4, [88] = 0, [89] = 4, [91] = 4, [92] = 4, [96] = 3, [97] = 0, [98] = 4, [99] = 0, [100] = 4, [104] = 4, [105] = 4, [106] = 8, [107] = 8, [108] = 8, [109] = 8, [110] = 8, [111] = 8, [119] = 1, [120] = 8, [121] = 8, [122] = 8, [123] = 4, [124] = 3, [125] = 0, [126] = 1, };
++#define WAIT_FOR_TRANSFORM_FEEDBACK__BLOCK_COUNT(p) bits(p, 0, 8)
++#define BRANCH_TO_AUTO_CHAINED_SUB_LIST__ADDRESS(p) bits(p, 0, 32)
++#define BRANCH__ADDRESS(p) bits(p, 0, 32)
++#define BRANCH_TO_SUB_LIST__ADDRESS(p) bits(p, 0, 32)
++#define START_ADDRESS_OF_GENERIC_TILE_LIST__START(p) bits(p, 0, 32)
++#define START_ADDRESS_OF_GENERIC_TILE_LIST__END(p) bits(p, 32, 32)
++#define BRANCH_TO_IMPLICIT_TILE_LIST__TILE_LIST_SET_NUMBER(p) bits(p, 0, 8)
++#define BRANCH_TO_EXPLICIT_SUPERTILE__ABSOLUTE_ADDRESS_OF_EXPLICIT_SUPERTILE_RENDER_LIST(p) bits(p, 24, 32)
++#define BRANCH_TO_EXPLICIT_SUPERTILE__EXPLICIT_SUPERTILE_NUMBER(p) bits(p, 16, 8)
++#define BRANCH_TO_EXPLICIT_SUPERTILE__ROW_NUMBER(p) bits(p, 8, 8)
++#define BRANCH_TO_EXPLICIT_SUPERTILE__COLUMN_NUMBER(p) bits(p, 0, 8)
++#define SUPERTILE_COORDINATES__ROW_NUMBER_IN_SUPERTILES(p) bits(p, 8, 8)
++#define SUPERTILE_COORDINATES__COLUMN_NUMBER_IN_SUPERTILES(p) bits(p, 0, 8)
++#define CLEAR_TILE_BUFFERS__CLEAR_Z_STENCIL_BUFFER(p) bits(p, 1, 1)
++#define CLEAR_TILE_BUFFERS__CLEAR_ALL_RENDER_TARGETS(p) bits(p, 0, 1)
++#define STORE_TILE_BUFFER_GENERAL__ADDRESS(p) bits(p, 64, 32)
++#define STORE_TILE_BUFFER_GENERAL__HEIGHT(p) bits(p, 48, 16)
++#define STORE_TILE_BUFFER_GENERAL__HEIGHT_IN_UB_OR_STRIDE(p) bits(p, 28, 20)
++#define STORE_TILE_BUFFER_GENERAL__R_B_SWAP(p) bits(p, 20, 1)
++#define STORE_TILE_BUFFER_GENERAL__CHANNEL_REVERSE(p) bits(p, 19, 1)
++#define STORE_TILE_BUFFER_GENERAL__CLEAR_BUFFER_BEING_STORED(p) bits(p, 18, 1)
++#define STORE_TILE_BUFFER_GENERAL__OUTPUT_IMAGE_FORMAT(p) bits(p, 12, 6)
++#define STORE_TILE_BUFFER_GENERAL__DECIMATE_MODE(p) bits(p, 10, 2)
++#define STORE_TILE_BUFFER_GENERAL__DITHER_MODE(p) bits(p, 8, 2)
++#define STORE_TILE_BUFFER_GENERAL__FLIP_Y(p) bits(p, 7, 1)
++#define STORE_TILE_BUFFER_GENERAL__MEMORY_FORMAT(p) bits(p, 4, 3)
++#define STORE_TILE_BUFFER_GENERAL__BUFFER_TO_STORE(p) bits(p, 0, 4)
++#define LOAD_TILE_BUFFER_GENERAL__ADDRESS(p) bits(p, 64, 32)
++#define LOAD_TILE_BUFFER_GENERAL__HEIGHT(p) bits(p, 48, 16)
++#define LOAD_TILE_BUFFER_GENERAL__HEIGHT_IN_UB_OR_STRIDE(p) bits(p, 28, 20)
++#define LOAD_TILE_BUFFER_GENERAL__R_B_SWAP(p) bits(p, 20, 1)
++#define LOAD_TILE_BUFFER_GENERAL__CHANNEL_REVERSE(p) bits(p, 19, 1)
++#define LOAD_TILE_BUFFER_GENERAL__FORCE_ALPHA_1(p) bits(p, 18, 1)
++#define LOAD_TILE_BUFFER_GENERAL__INPUT_IMAGE_FORMAT(p) bits(p, 12, 6)
++#define LOAD_TILE_BUFFER_GENERAL__DECIMATE_MODE(p) bits(p, 10, 2)
++#define LOAD_TILE_BUFFER_GENERAL__FLIP_Y(p) bits(p, 7, 1)
++#define LOAD_TILE_BUFFER_GENERAL__MEMORY_FORMAT(p) bits(p, 4, 3)
++#define LOAD_TILE_BUFFER_GENERAL__BUFFER_TO_LOAD(p) bits(p, 0, 4)
++#define INDEXED_PRIM_LIST__INDEX_OFFSET(p) bits(p, 40, 32)
++#define INDEXED_PRIM_LIST__ENABLE_PRIMITIVE_RESTARTS(p) bits(p, 39, 1)
++#define INDEXED_PRIM_LIST__LENGTH(p) bits(p, 8, 31)
++#define INDEXED_PRIM_LIST__INDEX_TYPE(p) bits(p, 6, 2)
++#define INDEXED_PRIM_LIST__MODE(p) bits(p, 0, 6)
++#define INDIRECT_INDEXED_INSTANCED_PRIM_LIST__STRIDE_IN_MULTIPLES_OF_4_BYTES(p) bits(p, 72, 8)
++#define INDIRECT_INDEXED_INSTANCED_PRIM_LIST__ADDRESS(p) bits(p, 40, 32)
++#define INDIRECT_INDEXED_INSTANCED_PRIM_LIST__ENABLE_PRIMITIVE_RESTARTS(p) bits(p, 39, 1)
++#define INDIRECT_INDEXED_INSTANCED_PRIM_LIST__NUMBER_OF_DRAW_INDIRECT_INDEXED_RECORDS(p) bits(p, 8, 31)
++#define INDIRECT_INDEXED_INSTANCED_PRIM_LIST__INDEX_TYPE(p) bits(p, 6, 2)
++#define INDIRECT_INDEXED_INSTANCED_PRIM_LIST__MODE(p) bits(p, 0, 6)
++#define INDEXED_INSTANCED_PRIM_LIST__INDEX_OFFSET(p) bits(p, 72, 32)
++#define INDEXED_INSTANCED_PRIM_LIST__NUMBER_OF_INSTANCES(p) bits(p, 40, 32)
++#define INDEXED_INSTANCED_PRIM_LIST__ENABLE_PRIMITIVE_RESTARTS(p) bits(p, 39, 1)
++#define INDEXED_INSTANCED_PRIM_LIST__INSTANCE_LENGTH(p) bits(p, 8, 31)
++#define INDEXED_INSTANCED_PRIM_LIST__INDEX_TYPE(p) bits(p, 6, 2)
++#define INDEXED_INSTANCED_PRIM_LIST__MODE(p) bits(p, 0, 6)
++#define VERTEX_ARRAY_PRIMS__INDEX_OF_FIRST_VERTEX(p) bits(p, 40, 32)
++#define VERTEX_ARRAY_PRIMS__LENGTH(p) bits(p, 8, 32)
++#define VERTEX_ARRAY_PRIMS__MODE(p) bits(p, 0, 8)
++#define INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS__STRIDE_IN_MULTIPLES_OF_4_BYTES(p) bits(p, 72, 8)
++#define INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS__ADDRESS(p) bits(p, 40, 32)
++#define INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS__NUMBER_OF_DRAW_INDIRECT_ARRAY_RECORDS(p) bits(p, 8, 32)
++#define INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS__MODE(p) bits(p, 0, 8)
++#define VERTEX_ARRAY_INSTANCED_PRIMS__INDEX_OF_FIRST_VERTEX(p) bits(p, 72, 32)
++#define VERTEX_ARRAY_INSTANCED_PRIMS__NUMBER_OF_INSTANCES(p) bits(p, 40, 32)
++#define VERTEX_ARRAY_INSTANCED_PRIMS__INSTANCE_LENGTH(p) bits(p, 8, 32)
++#define VERTEX_ARRAY_INSTANCED_PRIMS__MODE(p) bits(p, 0, 8)
++#define VERTEX_ARRAY_SINGLE_INSTANCE_PRIMS__INDEX_OF_FIRST_VERTEX(p) bits(p, 72, 32)
++#define VERTEX_ARRAY_SINGLE_INSTANCE_PRIMS__INSTANCE_ID(p) bits(p, 40, 32)
++#define VERTEX_ARRAY_SINGLE_INSTANCE_PRIMS__INSTANCE_LENGTH(p) bits(p, 8, 32)
++#define VERTEX_ARRAY_SINGLE_INSTANCE_PRIMS__MODE(p) bits(p, 0, 8)
++#define BASE_VERTEX_BASE_INSTANCE__BASE_INSTANCE(p) bits(p, 32, 32)
++#define BASE_VERTEX_BASE_INSTANCE__BASE_VERTEX(p) bits(p, 0, 32)
++#define INDEX_BUFFER_SETUP__ADDRESS(p) bits(p, 0, 32)
++#define INDEX_BUFFER_SETUP__SIZE(p) bits(p, 32, 32)
++#define SET_INSTANCEID__INSTANCE_ID(p) bits(p, 0, 32)
++#define SET_PRIMITIVEID__PRIMITIVE_ID(p) bits(p, 0, 32)
++#define PRIM_LIST_FORMAT__TRI_STRIP_OR_FAN(p) bits(p, 7, 1)
++#define PRIM_LIST_FORMAT__PRIMITIVE_TYPE(p) bits(p, 0, 6)
++#define SERIAL_NUMBER_LIST_START__ADDRESS(p) bits(p, 6, 26)
++#define SERIAL_NUMBER_LIST_START__BLOCK_SIZE(p) bits(p, 0, 2)
++#define GL_SHADER_STATE__ADDRESS(p) bits(p, 5, 27)
++#define GL_SHADER_STATE__NUMBER_OF_ATTRIBUTE_ARRAYS(p) bits(p, 0, 5)
++#define GL_SHADER_STATE_INCLUDING_TS__ADDRESS(p) bits(p, 5, 27)
++#define GL_SHADER_STATE_INCLUDING_TS__NUMBER_OF_ATTRIBUTE_ARRAYS(p) bits(p, 0, 5)
++#define GL_SHADER_STATE_INCLUDING_GS__ADDRESS(p) bits(p, 5, 27)
++#define GL_SHADER_STATE_INCLUDING_GS__NUMBER_OF_ATTRIBUTE_ARRAYS(p) bits(p, 0, 5)
++#define GL_SHADER_STATE_INCLUDING_TS_GS__ADDRESS(p) bits(p, 5, 27)
++#define GL_SHADER_STATE_INCLUDING_TS_GS__NUMBER_OF_ATTRIBUTE_ARRAYS(p) bits(p, 0, 5)
++#define VCM_CACHE_SIZE__NUMBER_OF_16_VERTEX_BATCHES_FOR_RENDERING(p) bits(p, 4, 4)
++#define VCM_CACHE_SIZE__NUMBER_OF_16_VERTEX_BATCHES_FOR_BINNING(p) bits(p, 0, 4)
++#define PRIMITIVE_COUNTS_FEEDBACK__ADDRESS(p) bits(p, 5, 27)
++#define PRIMITIVE_COUNTS_FEEDBACK__READ_WRITE_64BYTE(p) bits(p, 4, 1)
++#define PRIMITIVE_COUNTS_FEEDBACK__OP(p) bits(p, 0, 4)
++#define TRANSFORM_FEEDBACK_BUFFER__BUFFER_ADDRESS(p) bits(p, 32, 32)
++#define TRANSFORM_FEEDBACK_BUFFER__BUFFER_SIZE_IN_32_BIT_WORDS(p) bits(p, 2, 30)
++#define TRANSFORM_FEEDBACK_BUFFER__BUFFER_NUMBER(p) bits(p, 0, 2)
++#define TRANSFORM_FEEDBACK_SPECS__ENABLE(p) bits(p, 7, 1)
++#define TRANSFORM_FEEDBACK_SPECS__NUMBER_OF_16_BIT_OUTPUT_DATA_SPECS_FOLLOWING(p) bits(p, 0, 5)
++#define L1_CACHE_FLUSH_CONTROL__TMU_CONFIG_CACHE_CLEAR(p) bits(p, 12, 4)
++#define L1_CACHE_FLUSH_CONTROL__TMU_DATA_CACHE_CLEAR(p) bits(p, 8, 4)
++#define L1_CACHE_FLUSH_CONTROL__UNIFORMS_CACHE_CLEAR(p) bits(p, 4, 4)
++#define L1_CACHE_FLUSH_CONTROL__INSTRUCTION_CACHE_CLEAR(p) bits(p, 0, 4)
++#define L2T_CACHE_FLUSH_CONTROL__L2T_FLUSH_MODE(p) bits(p, 64, 4)
++#define L2T_CACHE_FLUSH_CONTROL__L2T_FLUSH_END(p) bits(p, 32, 32)
++#define L2T_CACHE_FLUSH_CONTROL__L2T_FLUSH_START(p) bits(p, 0, 32)
++#define STENCIL_CFG__STENCIL_WRITE_MASK(p) bits(p, 32, 8)
++#define STENCIL_CFG__BACK_CONFIG(p) bits(p, 29, 1)
++#define STENCIL_CFG__FRONT_CONFIG(p) bits(p, 28, 1)
++#define STENCIL_CFG__STENCIL_PASS_OP(p) bits(p, 25, 3)
++#define STENCIL_CFG__DEPTH_TEST_FAIL_OP(p) bits(p, 22, 3)
++#define STENCIL_CFG__STENCIL_TEST_FAIL_OP(p) bits(p, 19, 3)
++#define STENCIL_CFG__STENCIL_TEST_FUNCTION(p) bits(p, 16, 3)
++#define STENCIL_CFG__STENCIL_TEST_MASK(p) bits(p, 8, 8)
++#define STENCIL_CFG__STENCIL_REF_VALUE(p) bits(p, 0, 8)
++#define BLEND_ENABLES__MASK(p) bits(p, 0, 8)
++#define BLEND_CFG__RENDER_TARGET_MASK(p) bits(p, 24, 4)
++#define BLEND_CFG__COLOR_BLEND_DST_FACTOR(p) bits(p, 20, 4)
++#define BLEND_CFG__COLOR_BLEND_SRC_FACTOR(p) bits(p, 16, 4)
++#define BLEND_CFG__COLOR_BLEND_MODE(p) bits(p, 12, 4)
++#define BLEND_CFG__ALPHA_BLEND_DST_FACTOR(p) bits(p, 8, 4)
++#define BLEND_CFG__ALPHA_BLEND_SRC_FACTOR(p) bits(p, 4, 4)
++#define BLEND_CFG__ALPHA_BLEND_MODE(p) bits(p, 0, 4)
++#define BLEND_CONSTANT_COLOR__ALPHA_F16_(p) bits(p, 48, 16)
++#define BLEND_CONSTANT_COLOR__BLUE_F16_(p) bits(p, 32, 16)
++#define BLEND_CONSTANT_COLOR__GREEN_F16_(p) bits(p, 16, 16)
++#define BLEND_CONSTANT_COLOR__RED_F16_(p) bits(p, 0, 16)
++#define COLOR_WRITE_MASKS__MASK(p) bits(p, 0, 32)
++#define CENTROID_FLAGS__CENTROID_FLAGS_FOR_VARYINGS_V0_24(p) bits(p, 8, 24)
++#define CENTROID_FLAGS__ACTION_FOR_CENTROID_FLAGS_OF_HIGHER_NUMBERED_VARYINGS(p) bits(p, 6, 2)
++#define CENTROID_FLAGS__ACTION_FOR_CENTROID_FLAGS_OF_LOWER_NUMBERED_VARYINGS(p) bits(p, 4, 2)
++#define CENTROID_FLAGS__VARYING_OFFSET_V0(p) bits(p, 0, 4)
++#define SAMPLE_STATE__COVERAGE(p) bits(p, 16, 16)
++#define SAMPLE_STATE__MASK(p) bits(p, 0, 4)
++#define OCCLUSION_QUERY_COUNTER__ADDRESS(p) bits(p, 0, 32)
++#define CFG_BITS__DIRECT3D_PROVOKING_VERTEX(p) bits(p, 21, 1)
++#define CFG_BITS__DIRECT3D_POINT_FILL_MODE(p) bits(p, 20, 1)
++#define CFG_BITS__BLEND_ENABLE(p) bits(p, 19, 1)
++#define CFG_BITS__STENCIL_ENABLE(p) bits(p, 18, 1)
++#define CFG_BITS__EARLY_Z_UPDATES_ENABLE(p) bits(p, 17, 1)
++#define CFG_BITS__EARLY_Z_ENABLE(p) bits(p, 16, 1)
++#define CFG_BITS__Z_UPDATES_ENABLE(p) bits(p, 15, 1)
++#define CFG_BITS__DEPTH_TEST_FUNCTION(p) bits(p, 12, 3)
++#define CFG_BITS__DIRECT3D_WIREFRAME_TRIANGLES_MODE(p) bits(p, 11, 1)
++#define CFG_BITS__RASTERIZER_OVERSAMPLE_MODE(p) bits(p, 6, 2)
++#define CFG_BITS__LINE_RASTERIZATION(p) bits(p, 4, 2)
++#define CFG_BITS__ENABLE_DEPTH_OFFSET(p) bits(p, 3, 1)
++#define CFG_BITS__CLOCKWISE_PRIMITIVES(p) bits(p, 2, 1)
++#define CFG_BITS__ENABLE_REVERSE_FACING_PRIMITIVE(p) bits(p, 1, 1)
++#define CFG_BITS__ENABLE_FORWARD_FACING_PRIMITIVE(p) bits(p, 0, 1)
++#define FLAT_SHADE_FLAGS__FLAT_SHADE_FLAGS_FOR_VARYINGS_V0_24(p) bits(p, 8, 24)
++#define FLAT_SHADE_FLAGS__ACTION_FOR_FLAT_SHADE_FLAGS_OF_HIGHER_NUMBERED_VARYINGS(p) bits(p, 6, 2)
++#define FLAT_SHADE_FLAGS__ACTION_FOR_FLAT_SHADE_FLAGS_OF_LOWER_NUMBERED_VARYINGS(p) bits(p, 4, 2)
++#define FLAT_SHADE_FLAGS__VARYING_OFFSET_V0(p) bits(p, 0, 4)
++#define NON_PERSPECTIVE_FLAGS__NON_PERSPECTIVE_FLAGS_FOR_VARYINGS_V0_24(p) bits(p, 8, 24)
++#define NON_PERSPECTIVE_FLAGS__ACTION_FOR_NON_PERSPECTIVE_FLAGS_OF_HIGHER_NUMBERED_VARYINGS(p) bits(p, 6, 2)
++#define NON_PERSPECTIVE_FLAGS__ACTION_FOR_NON_PERSPECTIVE_FLAGS_OF_LOWER_NUMBERED_VARYINGS(p) bits(p, 4, 2)
++#define NON_PERSPECTIVE_FLAGS__VARYING_OFFSET_V0(p) bits(p, 0, 4)
++#define POINT_SIZE__POINT_SIZE(p) bits(p, 0, 32)
++#define LINE_WIDTH__LINE_WIDTH(p) bits(p, 0, 32)
++#define DEPTH_OFFSET__LIMIT(p) bits(p, 32, 32)
++#define DEPTH_OFFSET__DEPTH_OFFSET_UNITS(p) bits(p, 16, 16)
++#define DEPTH_OFFSET__DEPTH_OFFSET_FACTOR(p) bits(p, 0, 16)
++#define CLIP_WINDOW__CLIP_WINDOW_HEIGHT_IN_PIXELS(p) bits(p, 48, 16)
++#define CLIP_WINDOW__CLIP_WINDOW_WIDTH_IN_PIXELS(p) bits(p, 32, 16)
++#define CLIP_WINDOW__CLIP_WINDOW_BOTTOM_PIXEL_COORDINATE(p) bits(p, 16, 16)
++#define CLIP_WINDOW__CLIP_WINDOW_LEFT_PIXEL_COORDINATE(p) bits(p, 0, 16)
++#define VIEWPORT_OFFSET__COARSE_Y(p) bits(p, 54, 10)
++#define VIEWPORT_OFFSET__FINE_Y(p) bits(p, 32, 22)
++#define VIEWPORT_OFFSET__COARSE_X(p) bits(p, 22, 10)
++#define VIEWPORT_OFFSET__FINE_X(p) bits(p, 0, 22)
++#define CLIPPER_Z_MIN_MAX_CLIPPING_PLANES__MAXIMUM_ZW(p) bits(p, 32, 32)
++#define CLIPPER_Z_MIN_MAX_CLIPPING_PLANES__MINIMUM_ZW(p) bits(p, 0, 32)
++#define CLIPPER_XY_SCALING__VIEWPORT_HALF_HEIGHT_IN_1_256TH_OF_PIXEL(p) bits(p, 32, 32)
++#define CLIPPER_XY_SCALING__VIEWPORT_HALF_WIDTH_IN_1_256TH_OF_PIXEL(p) bits(p, 0, 32)
++#define CLIPPER_Z_SCALE_AND_OFFSET__VIEWPORT_Z_OFFSET_ZC_TO_ZS_(p) bits(p, 32, 32)
++#define CLIPPER_Z_SCALE_AND_OFFSET__VIEWPORT_Z_SCALE_ZC_TO_ZS_(p) bits(p, 0, 32)
++#define NUMBER_OF_LAYERS__NUMBER_OF_LAYERS(p) bits(p, 0, 8)
++#define TILE_BINNING_MODE_CFG__HEIGHT_IN_PIXELS_(p) bits(p, 48, 16)
++#define TILE_BINNING_MODE_CFG__WIDTH_IN_PIXELS_(p) bits(p, 32, 16)
++#define TILE_BINNING_MODE_CFG__DOUBLE_BUFFER_IN_NON_MS_MODE(p) bits(p, 15, 1)
++#define TILE_BINNING_MODE_CFG__MULTISAMPLE_MODE_4X_(p) bits(p, 14, 1)
++#define TILE_BINNING_MODE_CFG__MAXIMUM_BPP_OF_ALL_RENDER_TARGETS(p) bits(p, 12, 2)
++#define TILE_BINNING_MODE_CFG__NUMBER_OF_RENDER_TARGETS(p) bits(p, 8, 4)
++#define TILE_BINNING_MODE_CFG__TILE_ALLOCATION_BLOCK_SIZE(p) bits(p, 4, 2)
++#define TILE_BINNING_MODE_CFG__TILE_ALLOCATION_INITIAL_BLOCK_SIZE(p) bits(p, 2, 2)
++#define TILE_RENDERING_MODE_CFG_COMMON___PAD(p) bits(p, 52, 12)
++#define TILE_RENDERING_MODE_CFG_COMMON___EARLY_DEPTH_STENCIL_CLEAR(p) bits(p, 51, 1)
++#define TILE_RENDERING_MODE_CFG_COMMON___INTERNAL_DEPTH_TYPE(p) bits(p, 47, 4)
++#define TILE_RENDERING_MODE_CFG_COMMON___EARLY_Z_DISABLE(p) bits(p, 46, 1)
++#define TILE_RENDERING_MODE_CFG_COMMON___EARLY_Z_TEST_AND_UPDATE_DIRECTION(p) bits(p, 45, 1)
++#define TILE_RENDERING_MODE_CFG_COMMON___DOUBLE_BUFFER_IN_NON_MS_MODE(p) bits(p, 43, 1)
++#define TILE_RENDERING_MODE_CFG_COMMON___MULTISAMPLE_MODE_4X_(p) bits(p, 42, 1)
++#define TILE_RENDERING_MODE_CFG_COMMON___MAXIMUM_BPP_OF_ALL_RENDER_TARGETS(p) bits(p, 40, 2)
++#define TILE_RENDERING_MODE_CFG_COMMON___IMAGE_HEIGHT_PIXELS_(p) bits(p, 24, 16)
++#define TILE_RENDERING_MODE_CFG_COMMON___IMAGE_WIDTH_PIXELS_(p) bits(p, 8, 16)
++#define TILE_RENDERING_MODE_CFG_COMMON___NUMBER_OF_RENDER_TARGETS(p) bits(p, 4, 4)
++#define TILE_RENDERING_MODE_CFG_COMMON___SUB_ID(p) bits(p, 0, 4)
++#define TILE_RENDERING_MODE_CFG_COLOR___PAD(p) bits(p, 36, 28)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_3_CLAMP(p) bits(p, 34, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_3_INTERNAL_TYPE(p) bits(p, 30, 4)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_3_INTERNAL_BPP(p) bits(p, 28, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_2_CLAMP(p) bits(p, 26, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_2_INTERNAL_TYPE(p) bits(p, 22, 4)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_2_INTERNAL_BPP(p) bits(p, 20, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_1_CLAMP(p) bits(p, 18, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_1_INTERNAL_TYPE(p) bits(p, 14, 4)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_1_INTERNAL_BPP(p) bits(p, 12, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_0_CLAMP(p) bits(p, 10, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_0_INTERNAL_TYPE(p) bits(p, 6, 4)
++#define TILE_RENDERING_MODE_CFG_COLOR___RENDER_TARGET_0_INTERNAL_BPP(p) bits(p, 4, 2)
++#define TILE_RENDERING_MODE_CFG_COLOR___SUB_ID(p) bits(p, 0, 4)
++#define TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES___UNUSED(p) bits(p, 48, 16)
++#define TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES___Z_CLEAR_VALUE(p) bits(p, 16, 32)
++#define TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES___STENCIL_CLEAR_VALUE(p) bits(p, 8, 8)
++#define TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES___SUB_ID(p) bits(p, 0, 4)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1___CLEAR_COLOR_NEXT_24_BITS(p) bits(p, 40, 24)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1___CLEAR_COLOR_LOW_32_BITS(p) bits(p, 8, 32)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1___RENDER_TARGET_NUMBER(p) bits(p, 4, 4)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1___SUB_ID(p) bits(p, 0, 4)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART2___CLEAR_COLOR_MID_HIGH_24_BITS(p) bits(p, 40, 24)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART2___CLEAR_COLOR_MID_LOW_32_BITS(p) bits(p, 8, 32)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART2___RENDER_TARGET_NUMBER(p) bits(p, 4, 4)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART2___SUB_ID(p) bits(p, 0, 4)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3___PAD(p) bits(p, 53, 11)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3___UIF_PADDED_HEIGHT_IN_UIF_BLOCKS(p) bits(p, 40, 13)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3___RASTER_ROW_STRIDE_OR_IMAGE_HEIGHT_IN_PIXELS(p) bits(p, 24, 16)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3___CLEAR_COLOR_HIGH_16_BITS(p) bits(p, 8, 16)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3___RENDER_TARGET_NUMBER(p) bits(p, 4, 4)
++#define TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART3___SUB_ID(p) bits(p, 0, 4)
++#define TILE_COORDINATES__TILE_ROW_NUMBER(p) bits(p, 12, 12)
++#define TILE_COORDINATES__TILE_COLUMN_NUMBER(p) bits(p, 0, 12)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__NUMBER_OF_BIN_TILE_LISTS(p) bits(p, 61, 3)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__SUPERTILE_RASTER_ORDER(p) bits(p, 60, 1)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__MULTICORE_ENABLE(p) bits(p, 56, 1)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__TOTAL_FRAME_HEIGHT_IN_TILES(p) bits(p, 44, 12)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__TOTAL_FRAME_WIDTH_IN_TILES(p) bits(p, 32, 12)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__TOTAL_FRAME_HEIGHT_IN_SUPERTILES(p) bits(p, 24, 8)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__TOTAL_FRAME_WIDTH_IN_SUPERTILES(p) bits(p, 16, 8)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__SUPERTILE_HEIGHT_IN_TILES(p) bits(p, 8, 8)
++#define MULTICORE_RENDERING_SUPERTILE_CFG__SUPERTILE_WIDTH_IN_TILES(p) bits(p, 0, 8)
++#define MULTICORE_RENDERING_TILE_LIST_SET_BASE__ADDRESS(p) bits(p, 6, 26)
++#define MULTICORE_RENDERING_TILE_LIST_SET_BASE__TILE_LIST_SET_NUMBER(p) bits(p, 0, 4)
++#define TILE_LIST_INITIAL_BLOCK_SIZE__USE_AUTO_CHAINED_TILE_LISTS(p) bits(p, 2, 1)
++#define TILE_LIST_INITIAL_BLOCK_SIZE__SIZE_OF_FIRST_BLOCK_IN_CHAINED_TILE_LISTS(p) bits(p, 0, 2)
+diff --git a/include/hw/misc/bcm2711_v3d_standin.h b/include/hw/misc/bcm2711_v3d_standin.h
+new file mode 100644
+index 0000000..7f77e25
+--- /dev/null
++++ b/include/hw/misc/bcm2711_v3d_standin.h
+@@ -0,0 +1 @@
++void bcm2711_v3d_standin_map(Object *owner, MemoryRegion *into, hwaddr at);
 diff --git a/target/arm/helper.c b/target/arm/helper.c
 index 0c1299f..6257044 100644
 --- a/target/arm/helper.c
@@ -44,10 +490,10 @@ index 6986915..b061df9 100644
  }
  
 diff --git a/target/arm/tcg/cpu64.c b/target/arm/tcg/cpu64.c
-index 35cddba..cffa1f0 100644
+index 35cddba..fa2ea5d 100644
 --- a/target/arm/tcg/cpu64.c
 +++ b/target/arm/tcg/cpu64.c
-@@ -309,9 +309,10 @@ static void aarch64_a72_initfn(Object *obj)
+@@ -309,9 +309,15 @@ static void aarch64_a72_initfn(Object *obj)
      SET_IDREG(isar, ID_ISAR3, 0x01112131);
      SET_IDREG(isar, ID_ISAR4, 0x00011142);
      SET_IDREG(isar, ID_ISAR5, 0x00011121);
@@ -57,6 +503,11 @@ index 35cddba..cffa1f0 100644
 -    SET_IDREG(isar, ID_AA64ISAR0, 0x00011120);
 +    SET_IDREG(isar, ID_AA64ISAR0, 0x0021100110212120ull);
 +    SET_IDREG(isar, ID_AA64ISAR1, 0x0000001101211010ull);
++    if (getenv("A72_REAL")) { /* the BCM2711: no crypto extension either */
++        SET_IDREG(isar, ID_AA64PFR0, 0x00002222);
++        SET_IDREG(isar, ID_AA64ISAR0, 0x00010000);
++        SET_IDREG(isar, ID_AA64ISAR1, 0);
++    }
      SET_IDREG(isar, ID_AA64MMFR0, 0x00001124);
      cpu->isar.dbgdidr = 0x3516d000;
      cpu->isar.dbgdevid = 0x01110f13;
@@ -81,20 +532,25 @@ index c591c30..6810b56 100644
  
      pauth_check_trap(env, arm_current_el(env), GETPC());
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index dbf4759..10b5ecc 100644
+index dbf4759..15ed3d1 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,14 @@
  #include "exec/target_page.h"
  #include "translate.h"
  #include "translate-a64.h"
 +/* development only: execute PAC instructions (keys stay disabled) whatever the ID registers say */
-+static inline bool isar_feature_aa64_pauth_dec(const ARMISARegisters *id) { return true; }
++static inline bool isar_feature_aa64_pauth_dec(const ARMISARegisters *id)
++{
++    static int real = -1;
++    if (real < 0) { real = getenv("A72_REAL") != NULL; } /* A72_REAL=1: like the real CPU */
++    return !real;
++}
 +
  #include "qemu/log.h"
  #include "arm_ldst.h"
  #include "semihosting/semihost.h"
-@@ -1786,7 +1789,7 @@ static bool trans_BRAZ(DisasContext *s, arg_braz *a)
+@@ -1786,7 +1794,7 @@ static bool trans_BRAZ(DisasContext *s, arg_braz *a)
  {
      TCGv_i64 dst;
  
@@ -103,7 +559,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
  
-@@ -1801,7 +1804,7 @@ static bool trans_BLRAZ(DisasContext *s, arg_braz *a)
+@@ -1801,7 +1809,7 @@ static bool trans_BLRAZ(DisasContext *s, arg_braz *a)
  {
      TCGv_i64 dst, lr;
  
@@ -112,7 +568,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
  
-@@ -1823,7 +1826,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
+@@ -1823,7 +1831,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
  {
      TCGv_i64 dst;
  
@@ -121,7 +577,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
  
-@@ -1837,7 +1840,7 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
+@@ -1837,7 +1845,7 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
  {
      TCGv_i64 dst;
  
@@ -130,7 +586,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
      dst = auth_branch_target(s, cpu_reg(s,a->rn), cpu_reg_sp(s, a->rm), !a->m);
-@@ -1851,7 +1854,7 @@ static bool trans_BLRA(DisasContext *s, arg_bra *a)
+@@ -1851,7 +1859,7 @@ static bool trans_BLRA(DisasContext *s, arg_bra *a)
  {
      TCGv_i64 dst, lr;
  
@@ -139,7 +595,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
      dst = auth_branch_target(s, cpu_reg(s, a->rn), cpu_reg_sp(s, a->rm), !a->m);
-@@ -1895,7 +1898,7 @@ static bool trans_ERETA(DisasContext *s, arg_reta *a)
+@@ -1895,7 +1903,7 @@ static bool trans_ERETA(DisasContext *s, arg_reta *a)
  {
      TCGv_i64 dst;
  
@@ -148,7 +604,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
      if (s->current_el == 0) {
-@@ -3788,7 +3791,7 @@ static bool trans_LDRA(DisasContext *s, arg_LDRA *a)
+@@ -3788,7 +3796,7 @@ static bool trans_LDRA(DisasContext *s, arg_LDRA *a)
      MemOp memop;
  
      /* Load with pointer authentication */
@@ -157,7 +613,7 @@ index dbf4759..10b5ecc 100644
          return false;
      }
  
-@@ -8149,7 +8152,7 @@ static bool trans_GMI(DisasContext *s, arg_rrr *a)
+@@ -8149,7 +8157,7 @@ static bool trans_GMI(DisasContext *s, arg_rrr *a)
  
  static bool trans_PACGA(DisasContext *s, arg_rrr *a)
  {
@@ -166,7 +622,7 @@ index dbf4759..10b5ecc 100644
          gen_helper_pacga(cpu_reg(s, a->rd), tcg_env,
                           cpu_reg(s, a->rn), cpu_reg_sp(s, a->rm));
          return true;
-@@ -8256,15 +8259,15 @@ static bool gen_pacaut(DisasContext *s, arg_pacaut *a, NeonGenTwo64OpEnvFn fn)
+@@ -8256,15 +8264,15 @@ static bool gen_pacaut(DisasContext *s, arg_pacaut *a, NeonGenTwo64OpEnvFn fn)
      return true;
  }
  
@@ -190,7 +646,7 @@ index dbf4759..10b5ecc 100644
  
  static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
  {
-@@ -8275,8 +8278,8 @@ static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
+@@ -8275,8 +8283,8 @@ static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
      return true;
  }
  

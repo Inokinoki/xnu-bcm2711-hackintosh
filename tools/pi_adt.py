@@ -119,6 +119,10 @@ def build(dram_base, dram_size, cmdline='', ramdisk=None, sip0=None):
     usb.prop('name', 'usb')
     usb.prop('compatible', 'brcm,bcm2708-usb')
     usb.prop('usb-base', 0xFE980000)
+    gpu = root.child('gpu')
+    gpu.prop('name', 'gpu')
+    gpu.prop('compatible', 'brcm,2711-v3d')
+    gpu.prop('gpu-base', 0xFEC00000)
 
     # What macOS shows in "About This Mac": Apple's machines describe themselves in /product.
     product = root.child('product')

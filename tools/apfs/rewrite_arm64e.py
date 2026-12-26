@@ -18,7 +18,8 @@ where pointer authentication does nothing:
   LDAPR                             LDAR (ordered more strictly)
   LDAPUR, STLUR with offset 0       LDAR, STLR
 
-libcorecrypto.dylib is left alone: its self test compares its code with a fingerprint, and launchd stops when that fails.
+libcorecrypto.dylib compares its code with a fingerprint (HMAC-SHA256 with a zero key) when macOS starts, and launchd stops
+if they differ. The fingerprint is updated; if the original one is not as expected, nothing is written.
 
 Atomic instructions (LDADD, LDCLR, LDEOR, LDSET, SWP, CAS) need a loop. They become a branch to a helper that is written
 into the unused space between a library's header and its first section, at most 128 MB away, and branches back:
@@ -34,11 +35,15 @@ into the unused space between a library's header and its first section, at most 
 It changes neither the flags nor the 128 bytes below the stack pointer, which may be in use. CASP, the minimum and maximum
 operations, and accesses relative to SP stay for the kernel. A crash in a helper shows the helper's address.
 
-Only sections that the linker marked as pure instructions are touched. The page hashes are updated because the kernel checks pages against them; Apple's
-signature over the hashes is broken by that, so only kernels that do not verify it accept the file.
+Half precision arithmetic (FEAT_FP16) goes through helpers in the same way: widen, compute in single precision, narrow.
+
+Only sections that the linker marked as pure instructions are touched. The page hashes are updated because the
+kernel checks pages against them; Apple's signature over the hashes is broken by that, so only kernels that do not verify
+it accept the file.
 """
 import bisect
 import hashlib
+import hmac
 import struct
 import sys
 
@@ -46,7 +51,6 @@ import numpy as np
 
 PURE_INSTRUCTIONS = 0x80000000
 CHUNK = 1 << 20  # instructions at a time
-UNTOUCHED = (b'/usr/lib/system/libcorecrypto.dylib',)
 
 
 def u(x):
@@ -73,7 +77,13 @@ def left(w):
 
 
 def helper(w, at, back):
-    """the instructions of the helper at address `at` for the atomic instruction w, returning to `back`; None: not done"""
+    """the instructions of the helper at address `at` for the instruction w, returning to `back`; None: not done"""
+    if w >> 25 & 7 == 7:
+        return half_helper(w, at, back)
+    return atomic_helper(w, at, back)
+
+
+def atomic_helper(w, at, back):
     size, rn, rt, rs = w >> 30, w >> 5 & 31, w & 31, w >> 16 & 31
     cas = w & 0x3FA07C00 == 0x08A07C00
     op = w >> 12 & 15
@@ -111,6 +121,149 @@ def helper(w, at, back):
     out.append(0xA8CA0000 | b << 10 | 31 << 5 | a)          # ldp a, b, [sp], #160
     out.append(0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF))
     return out
+
+
+FCVTL, FCVTL2, FCVTN, FCVTN2 = 0x0E217800, 0x4E217800, 0x0E216800, 0x4E216800   # .4s <-> .4h, .8h
+
+
+def half_helper(w, at, back):
+    """like helper(), for half precision (FEAT_FP16): widen to single precision, compute, narrow. The result is the
+    same as with FP16 except that fused multiply-add rounds twice and that NaNs may differ in their payload."""
+    rd, rn, rm, ra = w & 31, w >> 5 & 31, w >> 16 & 31, w >> 10 & 31
+    t = [x for x in range(16, 32) if x not in (rd, rn, rm, ra)][:4]
+    if len(t) < 4:
+        return None
+    a, b, c, d = t
+    out = [0xADBA0000 | b << 10 | 31 << 5 | a,              # stp qa, qb, [sp, #-192]!
+           0xAD0103E0 | d << 10 | c]                        # stp qc, qd, [sp, #32]
+    low = lambda dst, src: 0x5E020400 | src << 5 | dst      # mov Hdst, Vsrc.h[0]
+    s_h = lambda dst, src: 0x1EE24000 | src << 5 | dst      # fcvt Sdst, Hsrc
+    h_s = lambda dst, src: 0x1E23C000 | src << 5 | dst      # fcvt Hdst, Ssrc
+    q = w & 1 << 30
+
+    def lanes(op, sources, result, accumulate=False):
+        """op(dst, src...) on the low, then the high half"""
+        for high in range(2 if q else 1):
+            dst = d if high else a
+            regs = []
+            if accumulate:
+                out.append((FCVTL2 if high else FCVTL) | rd << 5 | dst)
+            for src, tmp in zip(sources, (b, c)):
+                out.append((FCVTL2 if high else FCVTL) | src << 5 | tmp)
+                regs.append(tmp)
+            out.append(op(dst, *regs))
+        n1, n2 = {'float': (FCVTN, FCVTN2), 'mask': (0x0E612800, 0x4E612800),           # xtn
+                  'signed': (0x0E614800, 0x4E614800), 'unsigned': (0x2E614800, 0x6E614800)}[result]
+        out.append(n1 | a << 5 | a)
+        if q:
+            out.append(n2 | d << 5 | a)
+        out.append((0x4EA01C00 if q else 0x0EA01C00) | a << 16 | a << 5 | rd)           # mov Vd, Va
+
+    if w & 0xFFE00C00 == 0x1EE00800 and w >> 12 & 15 <= 8:                              # FMUL ... FNMUL Hd, Hn, Hm
+        out += [s_h(a, rn), s_h(b, rm), 0x1E200800 | w & 0xF000 | b << 16 | a << 5 | a, h_s(rd, a)]
+    elif w & 0xFFC00000 == 0x1FC00000:                                                  # FMADD ...
+        out += [s_h(a, rn), s_h(b, rm), s_h(c, ra), 0x1F000000 | w & 0x208000 | b << 16 | c << 10 | a << 5 | a,
+                h_s(rd, a)]
+    elif w & 0xFFE0FC07 == 0x1EE02000:                                                  # FCMP, FCMPE
+        out += [s_h(a, rn), s_h(b, rm), 0x1E202000 | w & 0x18 | (0 if w & 8 else b << 16) | a << 5]
+    elif w & 0xFFE00C00 == 0x1EE00400:                                                  # FCCMP, FCCMPE
+        out += [s_h(a, rn), s_h(b, rm), 0x1E200400 | w & 0xF01F | b << 16 | a << 5]
+    elif w & 0xFFE00C00 == 0x1EE00C00:                                                  # FCSEL
+        out += [low(a, rn), low(b, rm), 0x1E200C00 | w & 0xF000 | b << 16 | a << 5 | rd]
+    elif w & 0xFFE01FE0 == 0x1EE01000:                                                  # FMOV Hd, #imm
+        i = w >> 13 & 255
+        half = (i >> 7) << 15 | (1 - (i >> 6 & 1)) << 14 | (3 if i >> 6 & 1 else 0) << 12 | (i & 63) << 6
+        out = [0x0F008400 | (half >> 5 & 7) << 16 | (half & 31) << 5 | rd,    # movi Vd.4h, #low
+               0x0F00B400 | (half >> 13) << 16 | (half >> 8 & 31) << 5 | rd,       # orr Vd.4h, #high, lsl #8
+               low(rd, rd)]
+        return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
+    elif w & 0xFFFE7C00 == 0x1EE04000:                                                  # FMOV, FABS, FNEG, FSQRT
+        kind = w >> 15 & 3
+        if kind == 0:
+            out += [low(rd, rn)]
+        else:
+            out += [s_h(a, rn), 0x1E204000 | kind << 15 | a << 5 | a, h_s(rd, a)]
+    elif w & 0xFFFC7C00 == 0x1EE44000 and w >> 15 & 7 != 5:                             # FRINT*
+        out += [s_h(a, rn), 0x1E204000 | w & 0x3F8000 | a << 5 | a, h_s(rd, a)]
+    elif w & 0x7FE0FC00 == 0x1EE00000:                                                  # conversions, integer register
+        kind = w >> 16 & 31
+        if kind == 6:                                                                   # FMOV Wd, Hn
+            if rd == 31:
+                return None
+            out = [0x0E023C00 | rn << 5 | rd]
+            return out + [0x14000000 | (back - (at + 4) >> 2 & 0x3FFFFFF)]
+        if kind == 7:                                                                   # FMOV Hd, Wn
+            out = [0x1E270000 | rn << 5 | rd, low(rd, rd)]
+            return out + [0x14000000 | (back - (at + 8) >> 2 & 0x3FFFFFF)]
+        if kind in (2, 3):                                                              # SCVTF, UCVTF Hd, Rn
+            if w >> 31:
+                return None                                                             # 64 bits would round twice
+            out += [0x1E600000 | kind << 16 | rn << 5 | a,             # through double, exact
+                    0x1E63C000 | a << 5 | rd]
+        elif kind & 7 in (0, 1, 4, 5) and (kind >> 3 == 0 or kind & 7 < 2):
+            out += [s_h(a, rn), 0x1E200000 | w & 0x801F0000 | a << 5 | rd]
+        else:
+            return None
+    elif w & 0xDFFFFC00 == 0x5E79D800:                                                  # SCVTF, UCVTF Hd, Hn
+        out += [low(a, rn), (0x2F10A400 if w >> 29 & 1 else 0x0F10A400) | a << 5 | a,   # ushll, sshll Va.4s
+                0x5E21D800 | w & 1 << 29 | a << 5 | a, h_s(rd, a)]
+    elif w & 0x9F60C400 == 0x0E400400:                                                  # three vectors
+        op, u, e = w >> 11 & 7, w >> 29 & 1, w >> 23 & 1
+        kinds = {(0, 0, 0): 'float', (0, 0, 1): 'float', (0, 1, 0): 'acc', (0, 1, 1): 'acc', (0, 2, 0): 'float',
+                 (0, 2, 1): 'float', (0, 3, 0): 'float', (0, 4, 0): 'mask', (0, 6, 0): 'float', (0, 6, 1): 'float',
+                 (0, 7, 0): 'float', (0, 7, 1): 'float', (1, 3, 0): 'float', (1, 4, 0): 'mask', (1, 4, 1): 'mask',
+                 (1, 5, 0): 'mask', (1, 5, 1): 'mask', (1, 7, 0): 'float', (1, 2, 1): 'float',
+                 (1, 0, 0): 'pair', (1, 2, 0): 'pair', (1, 6, 0): 'pair', (1, 6, 1): 'pair', (1, 0, 1): 'pair'}
+        kind = kinds.get((u, op, e))
+        if kind is None:
+            return None
+        base = 0x4E20C400 | w & (1 << 29 | 1 << 23 | 7 << 11)
+        three = lambda dst, x, y: base | y << 16 | x << 5 | dst
+        if kind == 'pair':
+            if not q:
+                out += [FCVTL | rn << 5 | a, FCVTL | rm << 5 | b, three(a, a, b), FCVTN | a << 5 | rd]
+            else:
+                out += [FCVTL | rn << 5 | a, FCVTL2 | rn << 5 | b, three(a, a, b),
+                        FCVTL | rm << 5 | b, FCVTL2 | rm << 5 | c, three(b, b, c),
+                        FCVTN | a << 5 | a, FCVTN2 | b << 5 | a, 0x4EA01C00 | a << 16 | a << 5 | rd]
+        else:
+            lanes(three, (rn, rm), 'mask' if kind == 'mask' else 'float', kind == 'acc')
+    elif w & 0x9F7E0C00 == 0x0E780800:                                                  # one vector
+        op, key = w >> 12 & 31, (w >> 29 & 1, w >> 23 & 1, w >> 12 & 31)
+        floats = {(0, 1, 15), (1, 1, 15), (1, 1, 31), (0, 0, 24), (0, 0, 25), (0, 1, 24), (0, 1, 25), (1, 0, 24),
+                  (1, 0, 25), (1, 1, 25)}
+        base = 0x4E200800 | w & (1 << 29 | 1 << 23 | 1 << 16 | 31 << 12)
+        one = lambda dst, x: base | x << 5 | dst
+        if key in floats:
+            lanes(one, (rn,), 'float')
+        elif (w >> 23 & 1, op) in ((1, 12), (1, 13), (1, 14)) and key != (1, 1, 14):    # compare with zero
+            lanes(one, (rn,), 'mask')
+        elif op in (26, 27) or key[1:] == (0, 28):                                      # FCVT*S, FCVT*U
+            lanes(one, (rn,), 'unsigned' if key[0] else 'signed')
+        elif key[1:] == (0, 29):                                                        # SCVTF, UCVTF
+            for high in range(2 if q else 1):
+                x = d if high else a
+                out += [0x0F10A400 | w & 1 << 29 | high << 30 | rn << 5 | x, one(x, x)]
+            out.append(FCVTN | a << 5 | a)
+            if q:
+                out.append(FCVTN2 | d << 5 | a)
+            out.append((0x4EA01C00 if q else 0x0EA01C00) | a << 16 | a << 5 | rd)
+        else:
+            return None                                     # the estimates (FRECPE, FRSQRTE) have their own tables
+    elif w & 0xBFC0F400 & ~0x0800 in (0x0F001000, 0x0F005000, 0x0F009000):              # FMLA, FMLS, FMUL by element
+        rm &= 15
+        index = (w >> 11 & 1) << 2 | (w >> 21 & 1) << 1 | w >> 20 & 1
+        t = [x for x in range(16, 32) if x not in (rd, rn, rm)][:4]
+        a, b, c, d = t
+        out = [0xADBA0000 | b << 10 | 31 << 5 | a, 0xAD0103E0 | d << 10 | c]
+        out += [0x5E000400 | (index << 2 | 2) << 16 | rm << 5 | c, s_h(c, c)]           # mov Hc, Vm.h[i]; fcvt Sc, Hc
+        base = 0x4F800000 | w & 0xF000 | c << 16
+        lanes(lambda dst, x: base | x << 5 | dst, (rn,), 'float', w & 0xF000 != 0x9000)
+    else:
+        return None
+    out += [0xAD4103E0 | d << 10 | c,                       # ldp qc, qd, [sp, #32]
+            0xACC60000 | b << 10 | 31 << 5 | a]             # ldp qa, qb, [sp], #192
+    return out + [0x14000000 | (back - (at + 4 * len(out)) >> 2 & 0x3FFFFFF)]
 
 
 def rewrite(w):
@@ -174,9 +327,9 @@ class CacheFile:
         sys.exit(self.path + ': no SHA-256 code directory')
 
 
-def text_sections(files, caves):
+def text_sections(files, caves, crypto):
     """(address, file, offset, bytes) of every section of pure instructions; collects the unused space after the
-    headers in caves: [address, end, file, offset of the address]"""
+    headers in caves: [address, end, file, offset of the address], and the code and the fingerprint of libcorecrypto"""
     def find(address):
         for f in files:
             for a, size, off, _, _ in f.maps:
@@ -188,9 +341,7 @@ def text_sections(files, caves):
     table, count = struct.unpack('<II', main.read(0x1C0, 8))
     for i in range(count):
         address, _, _, name = struct.unpack('<QQQI', main.read(table + 32 * i, 28))
-        if main.read(name, 1024).split(b'\0')[0] in UNTOUCHED:
-            continue
-        header = address
+        header, name = address, main.read(name, 1024).split(b'\0')[0]
         f, h = find(header)
         if f is None:
             sys.exit('a file of the cache is missing')
@@ -204,6 +355,8 @@ def text_sections(files, caves):
                     s = q + 72 + 80 * k
                     address, n = struct.unpack_from('<QQ', head, s + 32)
                     first = min(first, address)
+                    if name == b'/usr/lib/system/libcorecrypto.dylib' and text:
+                        crypto[head[s:s + 16].rstrip(b'\0')] = (*find(address), n)
                     if struct.unpack_from('<I', head, s + 64)[0] & PURE_INSTRUCTIONS and n >= 4:
                         g, off = find(address)
                         yield address, g, off, n & ~3
@@ -221,7 +374,7 @@ def place_helpers(sites, caves):
     caves.sort(key=lambda c: c[0])
     starts = [c[0] for c in caves]
     reach = (1 << 27) - 4096
-    longest = 48
+    longest = 72
     # below[i], above[i]: the nearest cave with room at or before, at or after i - 1 and i (paths get shorter with use)
     below, above = list(range(len(caves) + 1)), list(range(len(caves) + 1))
 
@@ -267,13 +420,19 @@ def main():
     if write:  # refuse a file whose hashes are wrong already (checks every page that will change, before changing it)
         verified = {f: set() for f in files}
 
+    list(text_sections(files, [], crypto := {}))
+    f, off, n = crypto[b'__text']
+    g, at, _ = crypto[b'__fips_hmacs']
+    if hmac.new(bytes(1), f.read(off, n), hashlib.sha256).digest() != g.read(at, 32):
+        sys.exit('the fingerprint of libcorecrypto.dylib is not as expected')
+
     def check(f, page):
         start, count, size = tables[f]
         if page >= count or hashlib.sha256(f.read(page * size, size)).digest() != f.read(start + 32 * page, 32):
             sys.exit('%s: the hash of page %d is wrong already' % (f.path, page))
 
     caves, sites = [], []
-    for address, f, off, n in text_sections(files, caves):
+    for address, f, off, n in text_sections(files, caves, crypto):
         for at in range(off, off + n, CHUNK * 4):
             old = np.frombuffer(f.data[at:min(at + CHUNK * 4, off + n)].tobytes(), '<u4')
             new, stats = rewrite(old)
@@ -282,8 +441,19 @@ def main():
                 done[k] = done.get(k, 0) + v
             for k, mask in left(new):
                 stay[k] = stay.get(k, 0) + int(np.count_nonzero(mask))
+            # Some of these sections contain tables, too. A word there can look like an instruction with many operand
+            # bits by chance, so helpers are only for places without words that cannot be instructions (bits 28:25
+            # are 0 to 3; AMX is the exception) among the 16 before and after.
+            data = (((new >> u(25)) & u(15)) < 4) & ((new & u(0xFFFFFC00)) != u(0x201000))
+            table = np.concatenate(([0], np.cumsum(data)))
+            index = np.arange(len(new))
+            code = table[np.minimum(index + 17, len(new))] == table[np.maximum(index - 16, 0)]
             atomic = ((new & u(0x3B200C00)) == u(0x38200000)) | ((new & u(0x3FA07C00)) == u(0x08A07C00))
-            for i in np.nonzero(atomic)[0].tolist():
+            half = (((new & u(0x7F600000)) == u(0x1E600000)) & ((new & u(0x00800000)) != 0)) | \
+                ((new & u(0xFFC00000)) == u(0x1FC00000)) | ((new & u(0x9F60C400)) == u(0x0E400400)) | \
+                ((new & u(0x9F7E0C00)) == u(0x0E780800)) | ((new & u(0xDFFFFC00)) == u(0x5E79D800)) | \
+                ((new & u(0xBFC00400)) == u(0x0F000000))
+            for i in np.nonzero((atomic | half) & code)[0].tolist():
                 sites.append((address + at - off + 4 * i, f, at + 4 * i, int(new[i])))
             changed = np.nonzero(old != new)[0]
             if write and len(changed):
@@ -308,16 +478,28 @@ def main():
         handles[f].seek(off)
         handles[f].write(struct.pack('<%dI' % len(words), *words))
 
-    helpers = used = 0
+    def fingerprint():
+        f, off, n = crypto[b'__text']
+        if write:
+            handles[f].flush()
+        with open(f.path, 'rb') as x:
+            x.seek(off)
+            return hmac.new(bytes(1), x.read(n), hashlib.sha256).digest()
+
+    helpers = used = halves = 0
     for (address, f, off, w), at, g, where, code in place_helpers(sites, caves):
         helpers += 1
         used += 4 * len(code)
-        name = 'CAS' if w & 0x3FA07C00 == 0x08A07C00 else 'LDADD, SWP, ... (atomic)'
-        stay[name] -= 1
+        if w >> 25 & 7 == 7:
+            halves += 1
+        else:
+            stay['CAS' if w & 0x3FA07C00 == 0x08A07C00 else 'LDADD, SWP, ... (atomic)'] -= 1
         if write:
             patch(g, where, code)
             patch(f, off, [0x14000000 | (at - address >> 2 & 0x3FFFFFF)])
     if write:
+        f, off, _ = crypto[b'__fips_hmacs']
+        patch(f, off, struct.unpack('<8I', fingerprint()))
         for f, h in handles.items():
             h.flush()
             start, _, size = tables[f]
@@ -332,8 +514,8 @@ def main():
     print('%d instructions; %s:' % (total, 'replaced' if write else 'can be replaced'))
     for k, v in sorted(done.items(), key=lambda x: -x[1]):
         print('  %10d  %s' % (v, k))
-    print('  %10d  atomic instructions through helpers (%d KB of the %d KB after the headers)' %
-          (helpers, used >> 10, room >> 10))
+    print('  %10d  atomic and %d half precision instructions through helpers (%d KB of the %d KB after the headers)' %
+          (helpers - halves, halves, used >> 10, room >> 10))
     print('left to the kernel:')
     for k, v in sorted(stay.items(), key=lambda x: -x[1]):
         if v:
